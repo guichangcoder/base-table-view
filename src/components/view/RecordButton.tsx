@@ -203,6 +203,20 @@ function isSameOrigin(url: string): boolean {
 
 const SIMPLE_CONTENT_TYPES = ['text/plain', 'multipart/form-data', 'application/x-www-form-urlencoded'];
 
+/**
+ * 真实投递的发送窗口：同一按钮（表/记录/字段/地址/方法）在窗口内只投递一次。
+ * 组件内的同步锁只能挡住同一个实例；重复挂载或重复事件时由这里兜住。
+ */
+const RESEND_WINDOW = 2000;
+const lastSentAt = new Map<string, number>();
+
+function claimSend(key: string): boolean {
+  const now = Date.now();
+  if (now - (lastSentAt.get(key) ?? 0) < RESEND_WINDOW) return false;
+  lastSentAt.set(key, now);
+  return true;
+}
+
 /** CORS 简单请求判定：简单请求不触发预检，CORS 模式下浏览器也一定会把请求投递出去 */
 function isSimpleRequest(method: string, headers: Record<string, string>): boolean {
   if (method !== 'GET' && method !== 'HEAD' && method !== 'POST') return false;
@@ -267,6 +281,12 @@ async function sendRequest(
     } catch {
       return 'failed';
     }
+  }
+
+  if (!sameOrigin && !simple && customHeader) {
+    console.info(
+      '[RecordButton] 跨域且配置了自定义请求头：浏览器会先发一条预检 OPTIONS，业务请求本身仍只有 1 条；接收端若统计全部 HTTP 请求，请忽略 OPTIONS。',
+    );
   }
 
   try {
@@ -413,6 +433,16 @@ export function RecordButton({
     const aliasToId: Record<string, string> = {};
     Object.entries(fieldLabels ?? {}).forEach(([id, alias]) => {
       if (alias) aliasToId[alias] = id;
+    });
+    const sendKey = [tableId ?? '', recordId ?? '', field.id, cfg.method ?? 'POST', cfg.url.trim()].join('|');
+    if (!claimSend(sendKey)) {
+      console.warn('[RecordButton] 2 秒内重复触发同一按钮，已忽略本次投递');
+      return true;
+    }
+    console.info('[RecordButton] 投递 1 条请求', {
+      requestId: autoPayload.requestId,
+      method: (cfg.method || 'POST').toUpperCase(),
+      url: cfg.url.trim(),
     });
     const result = await sendRequest(cfg, autoPayload, {
       ...payload,

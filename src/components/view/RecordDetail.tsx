@@ -6,8 +6,13 @@ import { isButtonField, visibleFieldIds } from '../../utils/configOps';
 import { displayCell, formatCellValue } from '../../utils/valueConverter';
 import { hexToRgba, toneOf } from '../../utils/palette';
 import { fieldLabel } from '../../utils/validator';
-import { loadViewMeta } from '../../services/baseService';
-import { listRecords } from '../../services/recordService';
+import { isLinkType, loadViewMeta } from '../../services/baseService';
+import {
+  extractLinkIds,
+  getRecordsByIds,
+  listRecords,
+  userFieldIdsOf,
+} from '../../services/recordService';
 import { RecordButton } from './RecordButton';
 
 interface Props {
@@ -16,35 +21,115 @@ interface Props {
   record: RecordRow | null;
 }
 
+/** 子表单页条数与兜底扫描的最大页数（避免万级子表整表拉取） */
+const SUB_PAGE_SIZE = 100;
+const SUB_SCAN_PAGES = 10;
+
+/**
+ * 主表记录里「指向子表」的关联字段所保存的子记录 id。
+ * 主表没有这类字段（例如只在子表侧建了单向关联）时返回 undefined。
+ */
+function childIdsFromMain(
+  record: RecordRow,
+  fields: FieldMetaLite[],
+  subTableId: string,
+): string[] | undefined {
+  const mainLinks = fields.filter((f) => isLinkType(f.type) && f.linkTableId === subTableId);
+  if (!mainLinks.length) return undefined;
+  const ids: string[] = [];
+  mainLinks.forEach((f) => {
+    extractLinkIds(record.fields[f.id]).forEach((id) => {
+      if (!ids.includes(id)) ids.push(id);
+    });
+  });
+  return ids;
+}
+
+/** 服务端「关联字段筛选」被宿主拒绝时的兜底：分页读取子表，按关联单元格值本地匹配 */
+async function scanSubRecords(
+  sub: DocSubConfig,
+  allFields: FieldMetaLite[],
+  recordId: string,
+): Promise<RecordRow[]> {
+  const rows: RecordRow[] = [];
+  let pageToken: number | undefined;
+  for (let i = 0; i < SUB_SCAN_PAGES; i += 1) {
+    const page = await listRecords(sub.tableId, {
+      pageSize: SUB_PAGE_SIZE,
+      ...(typeof pageToken === 'number' ? { pageToken } : {}),
+      fields: allFields,
+      withDisplay: true,
+    });
+    rows.push(
+      ...page.records.filter((r) => extractLinkIds(r.fields[sub.linkFieldId]).includes(recordId)),
+    );
+    if (!page.hasMore || typeof page.pageToken !== 'number') break;
+    pageToken = page.pageToken;
+  }
+  return rows;
+}
+
 /** 单据子表：以只读横向表格展示当前记录关联的子表记录 */
-function SubTableBlock({ sub, recordId }: { sub: DocSubConfig; recordId: string }) {
+function SubTableBlock({
+  sub,
+  recordId,
+  childIds,
+}: {
+  sub: DocSubConfig;
+  recordId: string;
+  /** 主表记录反向关联字段里的子记录 id；undefined 表示主表没有指向子表的关联字段 */
+  childIds?: string[];
+}) {
   const [cols, setCols] = useState<FieldMetaLite[]>([]);
   const [rows, setRows] = useState<RecordRow[]>([]);
   const [tableName, setTableName] = useState('');
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
+  // 数组按内容做依赖，避免每次渲染都重新请求
+  const childKey = childIds ? `ids:${childIds.join(',')}` : 'none';
 
   useEffect(() => {
     let alive = true;
     setLoading(true);
     setError('');
-    loadViewMeta(sub.tableId)
-      .then(async (meta) => {
-        if (!alive) return;
-        setTableName(meta.tableName);
-        const usable = meta.fields.filter(
-          (f) => !f.unsupported && !f.isButton && f.id !== sub.linkFieldId,
-        );
-        const res = await listRecords(sub.tableId, {
-          pageSize: 200,
-          filterItems: [{ fieldId: sub.linkFieldId, operator: 'contains', value: recordId }],
-          fields: meta.fields,
-          withDisplay: true,
-        });
-        if (!alive) return;
-        setCols(usable);
-        setRows(res.records);
-      })
+    (async () => {
+      const meta = await loadViewMeta(sub.tableId);
+      if (!alive) return;
+      setTableName(meta.tableName);
+
+      const linkField = meta.fields.find((f) => f.id === sub.linkFieldId);
+      if (!linkField || !isLinkType(linkField.type)) {
+        throw new Error('子表关联字段已不存在或类型已变更，请在配置页重新选择子表');
+      }
+      const usable = meta.fields.filter(
+        (f) => !f.unsupported && !f.isButton && f.id !== sub.linkFieldId,
+      );
+      if (alive) setCols(usable);
+
+      let records: RecordRow[];
+      if (childIds) {
+        // 主表一侧的反向关联字段本身就是子记录清单：按记录 id 回读，绕开「关联字段筛选」
+        records = childIds.length
+          ? await getRecordsByIds(sub.tableId, childIds, userFieldIdsOf(usable))
+          : [];
+      } else {
+        try {
+          records = (
+            await listRecords(sub.tableId, {
+              pageSize: SUB_PAGE_SIZE,
+              filterItems: [{ fieldId: sub.linkFieldId, operator: 'contains', value: recordId }],
+              fields: meta.fields,
+              withDisplay: true,
+            })
+          ).records;
+        } catch (e) {
+          console.warn('[RecordDetail] 子表关联筛选失败，改为分页本地匹配:', e);
+          records = await scanSubRecords(sub, meta.fields, recordId);
+        }
+      }
+      if (!alive) return;
+      setRows(records);
+    })()
       .catch((e) => {
         if (alive) setError(String((e as Error)?.message ?? e));
       })
@@ -54,7 +139,9 @@ function SubTableBlock({ sub, recordId }: { sub: DocSubConfig; recordId: string 
     return () => {
       alive = false;
     };
-  }, [sub.tableId, sub.linkFieldId, recordId]);
+    // childKey 已覆盖 childIds 的内容变化
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sub.tableId, sub.linkFieldId, recordId, childKey]);
 
   return (
     <section className="doc-sub">
@@ -217,7 +304,12 @@ export function RecordDetail({ config, fields, record }: Props) {
       })}
 
       {subs.map((sub) => (
-        <SubTableBlock key={`${sub.tableId}:${sub.linkFieldId}`} sub={sub} recordId={record.recordId} />
+        <SubTableBlock
+          key={`${sub.tableId}:${sub.linkFieldId}`}
+          sub={sub}
+          recordId={record.recordId}
+          childIds={childIdsFromMain(record, fields, sub.tableId)}
+        />
       ))}
     </div>
   );
