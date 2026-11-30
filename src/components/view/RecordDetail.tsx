@@ -19,6 +19,10 @@ interface Props {
   config: PluginData;
   fields: FieldMetaLite[];
   record: RecordRow | null;
+  /** 按钮已触发、正在等待审批流回写：展示等待提示，避免用户以为状态没变 */
+  pending?: boolean;
+  /** 按钮请求投递成功：由上层启动该记录的回读 */
+  onButtonTriggered?: (recordId: string) => void;
 }
 
 /** 子表单页条数与兜底扫描的最大页数（避免万级子表整表拉取） */
@@ -199,7 +203,7 @@ function valueStyle(emphasis: { bold?: boolean; color?: string } | undefined): C
 }
 
 /** 单条记录的详情：主表字段按配置分组只读展示，子表以横向表格展示一次 */
-export function RecordDetail({ config, fields, record }: Props) {
+export function RecordDetail({ config, fields, record, pending, onButtonTriggered }: Props) {
   if (!record) {
     return (
       <div className="detail-empty">
@@ -245,6 +249,7 @@ export function RecordDetail({ config, fields, record }: Props) {
 
   return (
     <div className="detail">
+      {pending ? <div className="detail-pending">请等待审批状态更新</div> : null}
       {blocks.map(({ group, ids }) => {
         const tone = toneOf(group.color);
         return (
@@ -283,6 +288,7 @@ export function RecordDetail({ config, fields, record }: Props) {
                         fieldLabels={labelMap}
                         record={record}
                         fields={fields}
+                        onTriggered={onButtonTriggered}
                       />
                     ) : (
                       <div

@@ -25,6 +25,9 @@ const FT = FieldType as any;
 const PAGE_SIZE = 50;
 /** 前端累计展示上限：万级大表不能无限追加 DOM，超出后引导用户用筛选/搜索收窄 */
 const MAX_LOADED = 1000;
+/** 按钮触发后回读该记录的间隔（毫秒）与最长轮询次数：覆盖审批流 3~10 秒的回写延迟 */
+const WATCH_INTERVAL = 2000;
+const WATCH_MAX_TRIES = 20;
 
 /** 可用于筛选的字段类型（与配置面板、recordService.buildCondition 保持一致） */
 const FILTERABLE_TYPES = [
@@ -129,6 +132,8 @@ export function Workbench({ config }: Props) {
   const [sortDesc, setSortDesc] = useState(true);
 
   const [selectedId, setSelectedId] = useState('');
+  /** 正在等待审批回写的记录 id：详情顶部展示等待提示 */
+  const [pendingId, setPendingId] = useState('');
   const [form, setForm] = useState<{ mode: 'create' | 'edit' } | null>(null);
   /** 主子表单据新增页（配置了单据后可用） */
   const [docOpen, setDocOpen] = useState(false);
@@ -300,8 +305,97 @@ export function Workbench({ config }: Props) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeKey]);
 
+  /**
+   * 按钮触发后的回写跟踪。
+   *
+   * 审批流是服务端异步回写「审核状态」，前端只能靠回读感知。这里点击后每 2 秒
+   * 读一次该记录（只读单条，开销很小），字段被改写就替换列表里的这一行并停止；
+   * 超过 WATCH_MAX_TRIES 仍无变化（审批尚未发起/已失败）就静默结束，不打扰用户。
+   */
+  const watchRef = useRef<{ recordId: string; tries: number; baseline: string; timer: number } | null>(
+    null,
+  );
+
+  /** 记录列表的最新快照：点击瞬间用它取字段基线（闭包里拿不到最新 state） */
+  const recordsRef = useRef<RecordRow[]>(records);
+  useEffect(() => {
+    recordsRef.current = records;
+  }, [records]);
+
+  const stopWatch = () => {
+    const w = watchRef.current;
+    if (!w) return;
+    window.clearTimeout(w.timer);
+    watchRef.current = null;
+    setPendingId('');
+  };
+
+  // 切换数据表或卸载时停掉定时器，避免跟踪残留
+  useEffect(
+    () => () => {
+      const w = watchRef.current;
+      if (!w) return;
+      window.clearTimeout(w.timer);
+      watchRef.current = null;
+    },
+    [config.tableId],
+  );
+
+  const startWatch = (recordId: string) => {
+    const tableId = config.tableId;
+    if (!tableId) return;
+    stopWatch();
+    const current = recordsRef.current.find((r) => r.recordId === recordId);
+    const state = {
+      recordId,
+      tries: 0,
+      baseline: current ? JSON.stringify(current.fields ?? {}) : '',
+      timer: 0,
+    };
+    watchRef.current = state;
+    setPendingId(recordId);
+
+    const tick = async () => {
+      if (watchRef.current !== state) return;
+      // 页面在后台时不空转，回到前台继续
+      if (document.hidden) {
+        state.timer = window.setTimeout(tick, WATCH_INTERVAL);
+        return;
+      }
+      state.tries += 1;
+      try {
+        const row = await getRecordById(tableId, recordId, userFieldIds);
+        if (watchRef.current !== state) return;
+        const sig = JSON.stringify(row.fields ?? {});
+        // 首轮只补基线（本地可能没有这条记录），从下一轮开始比较
+        if (!state.baseline) {
+          state.baseline = sig;
+        } else if (sig !== state.baseline) {
+          idsRef.current.add(recordId);
+          setRecords((prev) =>
+            prev.some((r) => r.recordId === recordId)
+              ? prev.map((r) => (r.recordId === recordId ? row : r))
+              : [row, ...prev],
+          );
+          stopWatch();
+          return;
+        }
+      } catch {
+        /* 单次回读失败忽略，继续下一轮 */
+      }
+      if (state.tries >= WATCH_MAX_TRIES) {
+        stopWatch();
+        return;
+      }
+      state.timer = window.setTimeout(tick, WATCH_INTERVAL);
+    };
+    state.timer = window.setTimeout(tick, WATCH_INTERVAL);
+  };
+
   const fetchPage = async (reset: boolean) => {
     if (!config.tableId || !fields.length) return;
+    // 筛选/搜索/刷新会重建列表，正在跟踪的回写状态不再有意义
+    if (reset) stopWatch();
     // 「加载更多」串行化：并发点两次会拿到同一游标，产生重复数据
     if (!reset && loadingMoreRef.current) return;
 
@@ -787,7 +881,13 @@ export function Workbench({ config }: Props) {
         </div>
 
         <div className="wb-detail">
-          <RecordDetail config={config} fields={fields} record={selected} />
+          <RecordDetail
+            config={config}
+            fields={fields}
+            record={selected}
+            pending={!!selected && pendingId === selected.recordId}
+            onButtonTriggered={startWatch}
+          />
         </div>
       </main>
 

@@ -387,6 +387,8 @@ interface Props {
   record?: RecordRow | null;
   /** 全部字段元信息（用于把单元格值转成展示文本后比较） */
   fields?: FieldMetaLite[];
+  /** 请求成功投递后回调：上层据此轮询记录，等审批流回写字段后自动刷新 */
+  onTriggered?: (recordId: string) => void;
 }
 
 export function RecordButton({
@@ -398,6 +400,7 @@ export function RecordButton({
   fieldLabels,
   record,
   fields,
+  onTriggered,
 }: Props) {
   const text = title || field.buttonTitle || field.name || '按钮';
   const bg = buttonColor(field.buttonColor);
@@ -452,10 +455,12 @@ export function RecordButton({
     });
     if (result === 'ok') {
       Toast.success('已发送请求');
+      if (recordId) onTriggered?.(recordId);
       return true;
     }
     if (result === 'sent') {
       Toast.info('已发送请求');
+      if (recordId) onTriggered?.(recordId);
       return true;
     }
     Toast.error('按钮触发失败：无法访问该请求地址，请检查地址与跨域设置');

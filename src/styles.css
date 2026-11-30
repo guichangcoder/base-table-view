@@ -1082,6 +1082,15 @@ p.cfg-hint {
   gap: 14px;
 }
 
+.detail-pending {
+  padding: 8px 12px;
+  border: 1px solid rgba(51, 112, 255, 0.24);
+  border-radius: var(--radius);
+  background: var(--c-primary-weak);
+  color: var(--c-primary);
+  font-size: 13px;
+}
+
 .detail-empty {
   display: flex;
   align-items: center;
