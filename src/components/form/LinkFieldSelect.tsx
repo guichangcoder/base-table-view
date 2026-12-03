@@ -10,6 +10,8 @@ interface Props {
   disabled?: boolean;
   /** 单选模式：用于「合同」这类单值关联字段 */
   single?: boolean;
+  /** 配置的搜索字段（如合同编号）：按这些字段远程搜索，并展示编号以区分重名 */
+  searchFieldIds?: string[];
 }
 
 const SEARCH_DEBOUNCE = 300;
@@ -17,11 +19,24 @@ const OPTION_LIMIT = 50;
 /** 关联记录取不到首列文本时的展示占位，任何情况下都不向用户暴露记录 ID */
 const FALLBACK_LABEL = '未命名记录';
 
+/** 下拉项与已选标签的展示文本：名称重名时拼上搜索字段值（如合同编号）区分 */
+function labelOf(c: LinkCandidate): string {
+  const name = c.name || FALLBACK_LABEL;
+  return c.hint ? `${name}（${c.hint}）` : name;
+}
+
 /**
  * 关联字段编辑器：候选记录取自关联表首列，支持远程搜索。
  * 已选记录即使不在当前候选里也会保留标题，避免编辑态回显丢失。
  */
-export function LinkFieldSelect({ tableId, value, onChange, disabled, single }: Props) {
+export function LinkFieldSelect({
+  tableId,
+  value,
+  onChange,
+  disabled,
+  single,
+  searchFieldIds,
+}: Props) {
   const [candidates, setCandidates] = useState<LinkCandidate[]>([]);
   const [labels, setLabels] = useState<Record<string, string>>({});
   const [loading, setLoading] = useState(false);
@@ -34,7 +49,7 @@ export function LinkFieldSelect({ tableId, value, onChange, disabled, single }: 
     setLabels((prev) => {
       const next = { ...prev };
       list.forEach((c) => {
-        next[c.id] = c.name || FALLBACK_LABEL;
+        next[c.id] = labelOf(c);
       });
       return next;
     });
@@ -48,12 +63,14 @@ export function LinkFieldSelect({ tableId, value, onChange, disabled, single }: 
     };
   }, []);
 
+  const searchKey = (searchFieldIds ?? []).join(',');
+
   // 打开表单：先拉一批候选
   useEffect(() => {
     if (!tableId) return;
     let active = true;
     setLoading(true);
-    listLinkCandidates(tableId, { limit: OPTION_LIMIT })
+    listLinkCandidates(tableId, { limit: OPTION_LIMIT, searchFieldIds })
       .then((list) => {
         if (active && alive.current) updateCandidates(list);
       })
@@ -64,7 +81,9 @@ export function LinkFieldSelect({ tableId, value, onChange, disabled, single }: 
     return () => {
       active = false;
     };
-  }, [tableId]);
+    // searchFieldIds 用字符串化后的 searchKey 作为依赖
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tableId, searchKey]);
 
   // 已选记录标题回显：值来源可能是编辑态、草稿或前一次打开的表单
   const selectedKey = value.join(',');
@@ -74,13 +93,13 @@ export function LinkFieldSelect({ tableId, value, onChange, disabled, single }: 
     const missing = selectedKey ? selectedKey.split(',').filter((id) => id && !known.has(id) && !labels[id]) : [];
     if (!missing.length) return;
     let active = true;
-    listLinkCandidates(tableId, { recordIds: missing })
+    listLinkCandidates(tableId, { recordIds: missing, searchFieldIds })
       .then((list) => {
         if (!active || !alive.current || !list.length) return;
         setLabels((prev) => {
           const next = { ...prev };
           list.forEach((c) => {
-            next[c.id] = c.name || FALLBACK_LABEL;
+            next[c.id] = labelOf(c);
           });
           return next;
         });
@@ -95,7 +114,7 @@ export function LinkFieldSelect({ tableId, value, onChange, disabled, single }: 
 
   const options = useMemo(() => {
     const map = new Map<string, string>();
-    candidates.forEach((c) => map.set(c.id, c.name || FALLBACK_LABEL));
+    candidates.forEach((c) => map.set(c.id, labelOf(c)));
     Object.entries(labels).forEach(([id, name]) => {
       if (!map.has(id)) map.set(id, name || FALLBACK_LABEL);
     });
@@ -109,7 +128,7 @@ export function LinkFieldSelect({ tableId, value, onChange, disabled, single }: 
     if (timer.current) window.clearTimeout(timer.current);
     timer.current = window.setTimeout(() => {
       setLoading(true);
-      listLinkCandidates(tableId, { keyword, limit: OPTION_LIMIT })
+      listLinkCandidates(tableId, { keyword, limit: OPTION_LIMIT, searchFieldIds })
         .then((list) => {
           if (alive.current) updateCandidates(list);
         })

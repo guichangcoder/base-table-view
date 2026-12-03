@@ -79,6 +79,10 @@ export function RecordForm({ open, mode, config, fields, record, saving, onCance
   const linkTableIdOf = (f: FieldMetaLite): string | undefined =>
     f.linkTableId || config.links.find((l) => l.fieldId === f.id)?.tableId;
 
+  /** 关联字段配置的搜索字段（如合同编号），未配置时由关联表第一列兜底 */
+  const linkSearchFieldIdsOf = (f: FieldMetaLite): string[] | undefined =>
+    config.links.find((l) => l.fieldId === f.id)?.searchFieldIds;
+
   const blocks = useMemo(
     () =>
       config.groups
@@ -297,6 +301,7 @@ export function RecordForm({ open, mode, config, fields, record, saving, onCance
         options={optionsOf(field)}
         userOptions={users[field.id]}
         linkTableId={linkTableIdOf(field)}
+        linkSearchFieldIds={linkSearchFieldIdsOf(field)}
         label={fieldLabel(field, cfg)}
         fallbackText={formatCellValue(record ? displayCell(record, field.id) : undefined, field)}
       />

@@ -4,7 +4,14 @@
  */
 import { FieldType } from '@lark-base-open/js-sdk';
 import { getBridge } from './appContext';
-import { getTableCached, isLinkType, isTextType, isUserType, listFieldsCached } from './baseService';
+import {
+  getTableCached,
+  isLinkType,
+  isSearchableType,
+  isTextType,
+  isUserType,
+  listFieldsCached,
+} from './baseService';
 import { formatCellValue } from '../utils/valueConverter';
 import type { FieldMetaLite, FilterItem, LoadedRecordPage, RecordRow } from '../types';
 
@@ -417,6 +424,8 @@ export async function listUserCandidates(
 export interface LinkCandidate {
   id: string;
   name: string;
+  /** 附加区分文本（配置的搜索字段值，如合同编号）：名称重名时用于区分 */
+  hint?: string;
 }
 
 /** 关联表展示字段缓存：远程搜索每次都要取标题字段，避免重复请求元信息 */
@@ -437,25 +446,51 @@ async function displayFieldOf(tableId: string): Promise<FieldMetaLite | undefine
 }
 
 const LINK_CANDIDATE_LIMIT = 50;
+/** 参与搜索/区分展示的附加字段上限，避免下拉项文本过长 */
+const LINK_SEARCH_EXTRA_MAX = 2;
+
+/** 配置的搜索字段：排除展示字段，只保留宿主可检索的类型（文本/单选/多选） */
+async function linkSearchFieldsOf(
+  tableId: string,
+  ids: string[] | undefined,
+  displayId: string,
+): Promise<FieldMetaLite[]> {
+  const wanted = (ids ?? []).filter((id) => !!id && id !== displayId);
+  if (!wanted.length) return [];
+  const fields = await listFieldsCached(tableId);
+  const byId = new Map(fields.map((f) => [f.id, f]));
+  return wanted
+    .map((id) => byId.get(id))
+    .filter((f): f is FieldMetaLite => !!f && isSearchableType(f.type))
+    .slice(0, LINK_SEARCH_EXTRA_MAX);
+}
 
 /**
  * 关联字段候选记录：用关联表首列作为展示文本。
  * - 传 recordIds：按 id 回读（编辑态回显已关联记录）
  * - 传 keyword：服务端模糊搜索
  * - 都不传：返回前 N 条候选
+ * searchFieldIds 为配置的搜索字段（如合同编号），既参与关键词匹配，也作为 hint 区分重名。
  * 取不到文本时不回退记录 id，交由调用方显示占位（不向用户暴露记录 id）。
  */
 export async function listLinkCandidates(
   tableId: string,
-  options: { keyword?: string; recordIds?: string[]; limit?: number } = {},
+  options: { keyword?: string; recordIds?: string[]; limit?: number; searchFieldIds?: string[] } = {},
 ): Promise<LinkCandidate[]> {
   if (!tableId) return [];
   const display = await displayFieldOf(tableId);
   if (!display) return [];
+  const extras = await linkSearchFieldsOf(tableId, options.searchFieldIds, display.id);
 
   const toCandidates = (rows: RecordRow[]): LinkCandidate[] =>
     rows
-      .map((r) => ({ id: r.recordId, name: formatCellValue(r.fields[display.id], display) }))
+      .map((r) => {
+        const hint = extras
+          .map((f) => formatCellValue(r.fields[f.id], f))
+          .filter((text) => !!text)
+          .join(' · ');
+        return { id: r.recordId, name: formatCellValue(r.fields[display.id], display), hint };
+      })
       .filter((c) => !!c.id);
 
   const ids = (options.recordIds ?? []).filter(Boolean);
@@ -464,8 +499,8 @@ export async function listLinkCandidates(
   const res = await listRecords(tableId, {
     pageSize: Math.min(options.limit ?? LINK_CANDIDATE_LIMIT, MAX_PAGE_SIZE),
     keyword: options.keyword,
-    searchFieldIds: [display.id],
-    fields: [display],
+    searchFieldIds: [display.id, ...extras.map((f) => f.id)],
+    fields: [display, ...extras],
   });
   return toCandidates(res.records);
 }

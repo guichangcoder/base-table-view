@@ -270,7 +270,10 @@ export function Workbench({ config }: Props) {
     effectiveFilterIds.forEach((id) => {
       const field = fieldMap.get(id);
       if (!field || !isLinkType(field.type) || !field.linkTableId || linkOptions[id]) return;
-      listLinkCandidates(field.linkTableId, { limit: 200 })
+      listLinkCandidates(field.linkTableId, {
+        limit: 200,
+        searchFieldIds: config.links.find((l) => l.fieldId === field.id)?.searchFieldIds,
+      })
         .then((list) => {
           if (alive) setLinkOptions((prev) => ({ ...prev, [id]: list }));
         })
@@ -621,7 +624,11 @@ export function Workbench({ config }: Props) {
   /** 关联字段筛选：远程搜索关联表记录，并保留已选中的那条，避免下拉回显成记录 id */
   const searchLinkCandidates = (field: FieldMetaLite, keyword: string) => {
     if (!field.linkTableId) return;
-    void listLinkCandidates(field.linkTableId, { keyword, limit: 100 })
+    void listLinkCandidates(field.linkTableId, {
+      keyword,
+      limit: 100,
+      searchFieldIds: config.links.find((l) => l.fieldId === field.id)?.searchFieldIds,
+    })
       .then((list) =>
         setLinkOptions((prev) => {
           const cur = prev[field.id] ?? [];
@@ -702,7 +709,10 @@ export function Workbench({ config }: Props) {
           filter
           remote
           style={{ width: '100%' }}
-          optionList={options.map((c) => ({ label: c.name || '（未命名记录）', value: c.id }))}
+          optionList={options.map((c) => {
+            const name = c.name || '（未命名记录）';
+            return { label: c.hint ? `${name}（${c.hint}）` : name, value: c.id };
+          })}
           onSearch={(kw) => searchLinkCandidates(field, kw)}
           onChange={(v) => setFilterValues((prev) => ({ ...prev, [field.id]: v ? String(v) : '' }))}
         />

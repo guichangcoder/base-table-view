@@ -19,6 +19,8 @@ interface Props {
   userOptions?: UserCandidate[];
   /** 关联字段的目标表 id */
   linkTableId?: string;
+  /** 关联字段的搜索字段（如合同编号）：按这些字段远程搜索关联记录 */
+  linkSearchFieldIds?: string[];
   /** 展示用字段名（配置了自定义标签时优先） */
   label?: string;
   /** 取不到关联表等场景下的兜底展示文本 */
@@ -33,6 +35,7 @@ export function FieldEditor({
   options = [],
   userOptions = [],
   linkTableId,
+  linkSearchFieldIds,
   label,
   fallbackText,
 }: Props) {
@@ -136,6 +139,7 @@ export function FieldEditor({
           tableId={linkTableId}
           value={Array.isArray(v) ? v.map(String) : []}
           onChange={(ids) => onChange(ids)}
+          searchFieldIds={linkSearchFieldIds}
         />
       );
     }

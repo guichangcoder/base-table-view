@@ -104,6 +104,7 @@ export function buildDefaultConfig(
         fieldId: f.id,
         tableId: f.linkTableId as string,
         displayFieldIds: [],
+        searchFieldIds: [],
         maxRows: 20,
       })),
   };
@@ -168,6 +169,7 @@ export function syncConfig(config: PluginData, fields: FieldMetaLite[]): PluginD
       fieldId: f.id,
       tableId: f.linkTableId as string,
       displayFieldIds: old?.displayFieldIds ?? [],
+      searchFieldIds: old?.searchFieldIds ?? [],
       maxRows: old?.maxRows ?? 20,
     };
   });

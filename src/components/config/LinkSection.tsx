@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import { InputNumber, Select, Spin, Tag, Toast } from '@douyinfe/semi-ui';
 import type { FieldMetaLite, PluginData } from '../../types';
 import { updateLink } from '../../utils/configOps';
-import { listFields } from '../../services/baseService';
+import { isSearchableType, listFields } from '../../services/baseService';
 
 const MAX_DISPLAY_FIELDS = 8;
 
@@ -65,6 +65,7 @@ export function LinkSection({ config, fields, onChange }: Props) {
       </div>
       <p className="cfg-hint">
         关联字段在前端会以「纵向展开的表格」展示。选择要展示的关联表字段（最多 {MAX_DISPLAY_FIELDS} 个），不选则默认展示关联表第一列。
+        表单里选择关联记录时默认按第一列搜索，名称容易重名，可在「搜索字段」里加上编号等唯一字段。
       </p>
 
       {config.links.length === 0 ? (
@@ -122,6 +123,31 @@ export function LinkSection({ config, fields, onChange }: Props) {
                         className="link-select"
                       />
                     )}
+                  </div>
+
+                  <div className="link-row">
+                    <span className="link-label">搜索字段</span>
+                    {loading && options.length === 0 ? (
+                      <Spin size="small" />
+                    ) : (
+                      <Select
+                        multiple
+                        size="small"
+                        placeholder="默认按关联表第一列搜索"
+                        value={link.searchFieldIds ?? []}
+                        maxTagCount={3}
+                        filter
+                        optionList={options
+                          .filter((f) => isSearchableType(f.type))
+                          .map((f) => ({ label: f.name, value: f.id }))}
+                        onChange={(v) => {
+                          const ids = Array.isArray(v) ? v.map(String) : [];
+                          onChange(updateLink(config, link.fieldId, { searchFieldIds: ids }));
+                        }}
+                        className="link-select"
+                      />
+                    )}
+                    <span className="cfg-hint">按这些字段搜索，并显示在选项里区分重名</span>
                   </div>
 
                   <div className="link-row">

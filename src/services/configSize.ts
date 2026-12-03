@@ -130,6 +130,7 @@ function compactLink(l: LinkDisplayConfig): LinkDisplayConfig {
     fieldId: l.fieldId,
     tableId: l.tableId,
     displayFieldIds: l.displayFieldIds.filter(Boolean).slice(0, 8),
+    searchFieldIds: (l.searchFieldIds ?? []).filter(Boolean).slice(0, 2),
     maxRows: Math.min(Math.max(l.maxRows || 20, 1), 100),
   };
 }
@@ -383,6 +384,7 @@ export function hydrateConfig(raw: unknown): PluginData {
             fieldId: String(l.fieldId),
             tableId: String(l.tableId ?? ''),
             displayFieldIds: Array.isArray(l.displayFieldIds) ? l.displayFieldIds.map(String) : [],
+            searchFieldIds: Array.isArray(l.searchFieldIds) ? l.searchFieldIds.map(String) : [],
             maxRows: typeof l.maxRows === 'number' ? l.maxRows : 20,
           }))
       : [],

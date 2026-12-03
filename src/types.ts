@@ -97,6 +97,8 @@ export interface LinkDisplayConfig {
   tableId: string;
   /** 展示的目标表字段 */
   displayFieldIds: string[];
+  /** 远程搜索参与匹配的目标表字段（如合同编号）；为空时按第一列搜索 */
+  searchFieldIds?: string[];
   /** 最多展开行数 */
   maxRows: number;
 }

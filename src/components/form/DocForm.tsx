@@ -877,6 +877,9 @@ export function DocForm({ open, config, fields, onCancel, onSaved }: Props) {
                         tableId={meta.contractTableId}
                         value={row.contractId ? [row.contractId] : []}
                         onChange={(ids) => handleContractChange(row.key, ids[0] ?? '')}
+                        searchFieldIds={
+                          config.links.find((l) => l.fieldId === doc?.contractFieldId)?.searchFieldIds
+                        }
                       />
                     ) : (
                       <div className="form-readonly">合同关联字段不可用，请检查配置</div>
