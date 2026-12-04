@@ -31,12 +31,13 @@ import {
   docReady,
   fetchDocFillData,
   loadDocMeta,
-  resolveMapping,
+  resolveMappingDetailed,
   splitCellValues,
   subTargets,
   type DocMeta,
   type DocSourceData,
   type DocSubMeta,
+  type MappingIssue,
   type ResolvedMap,
   type SourceFields,
 } from '../../services/docService';
@@ -52,6 +53,8 @@ interface SubRowState {
   values: Record<string, FormValue>;
   /** 多值来源拆分后按行带入的只读值（如合同产品线：一个值一行） */
   preset?: Record<string, FormValue>;
+  /** 用户手动改写的值，优先级高于映射带出（如子表关联字段改选客户） */
+  overrides?: Record<string, FormValue>;
 }
 
 interface MainRowState {
@@ -255,29 +258,57 @@ export function DocForm({ open, config, fields, onCancel, onSaved }: Props) {
     [mainSourceFields, meta],
   );
 
-  const mainPairs = useMemo(
-    () => (meta ? resolveMapping(mainDisplay, sourceFields, doc?.main, 'hop1') : []),
+  const mainResolution = useMemo(
+    () =>
+      meta
+        ? resolveMappingDetailed(mainDisplay, sourceFields, doc?.main, 'hop1')
+        : { pairs: [] as ResolvedMap[], issues: [] as MappingIssue[] },
     [meta, mainDisplay, sourceFields, doc?.main],
   );
+  const mainPairs = mainResolution.pairs;
 
-  /** 子表 tableId → (目标字段 id → 来源解析) */
-  const subResolved = useMemo(() => {
-    const m = new Map<string, Map<string, ResolvedMap>>();
+  /** 子表 tableId → (目标字段 id → 来源解析)，同时保留解析失败的目标字段 */
+  const subResolution = useMemo(() => {
+    const m = new Map<
+      string,
+      { pairMap: Map<string, ResolvedMap>; issues: MappingIssue[] }
+    >();
     meta?.subMetas.forEach((sm) => {
       const targets = subTargetMap.get(sm.tableId) ?? [];
-      const pairs = resolveMapping(targets, sourceFields, sm.mapping, 'main');
-      m.set(sm.tableId, new Map(pairs.map((p) => [p.to.id, p])));
+      const { pairs, issues } = resolveMappingDetailed(targets, sourceFields, sm.mapping, 'main');
+      m.set(sm.tableId, { pairMap: new Map(pairs.map((p) => [p.to.id, p])), issues });
     });
     return m;
   }, [meta, subTargetMap, sourceFields]);
 
-  /** 是否有子表字段配置为从客户记录带出（用于客户信息缺失提示） */
-  const hasHop2Mapping = useMemo(() => {
-    for (const map of subResolved.values()) {
-      for (const p of map.values()) if (p.src === 'hop2') return true;
-    }
-    return false;
-  }, [subResolved]);
+  const subResolved = useMemo(() => {
+    const m = new Map<string, Map<string, ResolvedMap>>();
+    subResolution.forEach((v, k) => m.set(k, v.pairMap));
+    return m;
+  }, [subResolution]);
+
+  /** 显式配置了来源但解析失败的目标字段：表单顶部统一提示，不再静默不带出 */
+  const mappingIssues = useMemo(() => {
+    const all: MappingIssue[] = [...mainResolution.issues];
+    subResolution.forEach((v) => all.push(...v.issues));
+    const seen = new Set<string>();
+    return all.filter((it) => {
+      if (seen.has(it.targetId)) return false;
+      seen.add(it.targetId);
+      return true;
+    });
+  }, [mainResolution, subResolution]);
+
+  /** 是否有任何字段依赖合同的客户信息（含子表关联字段指向客户的情况） */
+  const needCustomer = useMemo(() => {
+    const pairs: ResolvedMap[] = [...mainResolution.pairs];
+    subResolved.forEach((m) => m.forEach((p) => pairs.push(p)));
+    return pairs.some(
+      (p) =>
+        p.src === 'hop2' ||
+        (p.src === 'hop1' && !!meta?.customerFieldId && p.from.id === meta.customerFieldId),
+    );
+  }, [mainResolution, subResolved, meta?.customerFieldId]);
 
   /** 全部子表可填字段，用于加载选项/人员候选 */
   const allSubFields = useMemo(() => {
@@ -400,6 +431,33 @@ export function DocForm({ open, config, fields, onCancel, onSaved }: Props) {
       ),
     );
 
+  /** 写入/清除子表字段的手动改写值：undefined 表示恢复自动带出 */
+  const setSubOverride = (
+    rowKey: string,
+    tableId: string,
+    subKey: string,
+    fieldId: string,
+    value: FormValue | undefined,
+  ) =>
+    setRows((prev) =>
+      prev.map((r) => {
+        if (r.key !== rowKey) return r;
+        return {
+          ...r,
+          subs: {
+            ...r.subs,
+            [tableId]: (r.subs[tableId] ?? []).map((s) => {
+              if (s.key !== subKey) return s;
+              const overrides = { ...(s.overrides ?? {}) };
+              if (value === undefined) delete overrides[fieldId];
+              else overrides[fieldId] = value;
+              return { ...s, overrides };
+            }),
+          },
+        };
+      }),
+    );
+
   const mainValueOf = (row: MainRowState, field: FieldMetaLite): FormValue =>
     row.auto[field.id] !== undefined ? toFormValue(row.auto[field.id], field) : row.values[field.id];
 
@@ -450,7 +508,12 @@ export function DocForm({ open, config, fields, onCancel, onSaved }: Props) {
         resolved.from,
         field,
       );
-      if (!isEmptyValue(raw)) return { value: toFormValue(raw, field), auto: true };
+      if (!isEmptyValue(raw)) {
+        const v = toFormValue(raw, field);
+        // 关联字段的空关联（recordIds 为空数组）不算带出值，避免显示“已带出”但实际为空
+        const empty = Array.isArray(v) ? v.length === 0 : v === '';
+        if (!empty) return { value: v, auto: true };
+      }
       return { value: sub.values[field.id], auto: false };
     }
     // main：来源为引用类字段（关联、人员）时取展示文本
@@ -478,13 +541,15 @@ export function DocForm({ open, config, fields, onCancel, onSaved }: Props) {
   const userOptionsOf = (tableId: string | undefined, field: FieldMetaLite): UserCandidate[] =>
     tableId ? users[`${tableId}:${field.id}`] ?? [] : [];
 
-  /** 子表字段有效值：多值拆分带入优先，其次映射带出，最后取用户输入 */
+  /** 子表字段有效值：用户手动改写优先，其次多值拆分带入，最后映射带出 / 用户输入 */
   const subFieldValue = (
     row: MainRowState,
     sub: SubRowState,
     field: FieldMetaLite,
     resolved: ResolvedMap | undefined,
   ): { value: FormValue | undefined; auto: boolean } => {
+    const override = sub.overrides?.[field.id];
+    if (override !== undefined) return { value: override, auto: false };
     const preset = sub.preset?.[field.id];
     if (preset !== undefined) return { value: preset, auto: true };
     return subValueOf(row, sub, field, resolved);
@@ -536,15 +601,18 @@ export function DocForm({ open, config, fields, onCancel, onSaved }: Props) {
     }
     try {
       const data = await fetchDocFillData(meta, contractId);
+      const hints: string[] = [];
+      if (needCustomer) {
+        if (data.hop2Error) hints.push(`客户信息读取失败：${data.hop2Error}，请手动选择客户`);
+        else if (!data.hasHop2) hints.push('合同未关联客户，请手动选择客户');
+        else if (data.hop2Count > 1) hints.push('合同关联了多个客户，已取第一个');
+      }
       patchRow(rowKey, {
         auto: collectAuto(mainPairs, data),
         sourceData: data,
         subs: buildSubRows(data),
         loading: false,
-        fillError:
-          hasHop2Mapping && !data.hasHop2
-            ? '未查询到合同关联的客户信息，相关字段请手动填写'
-            : '',
+        fillError: hints.join('；'),
       });
     } catch (e) {
       // EX1/EX3：带出失败不阻断，保留待手动填写的行
@@ -743,6 +811,49 @@ export function DocForm({ open, config, fields, onCancel, onSaved }: Props) {
                       const isMissing = !!missing[
                         `${row.key}:${sm.tableId}:${sub.key}:${field.id}`
                       ];
+                      const isLinkField = isLinkType(field.type) && !!field.linkTableId;
+                      const manual = sub.overrides?.[field.id] !== undefined;
+                      // 关联字段即使自动带出也要可编辑：改选后写入手动值，可一键恢复自动带出
+                      if (isLinkField) {
+                        return (
+                          <td key={field.id} className={isMissing ? 'missing' : undefined}>
+                            <div className="sub-link-cell">
+                              <LinkFieldSelect
+                                single
+                                tableId={field.linkTableId as string}
+                                value={Array.isArray(value) ? value.map(String) : []}
+                                onChange={(ids) =>
+                                  setSubOverride(row.key, sm.tableId, sub.key, field.id, ids)
+                                }
+                                searchFieldIds={sm.linkSearchFields?.[field.id]}
+                              />
+                              {manual ? (
+                                <div className="sub-link-status">
+                                  <Tag size="small" color="orange">
+                                    已手动指定
+                                  </Tag>
+                                  <Button
+                                    theme="borderless"
+                                    size="small"
+                                    disabled={saving}
+                                    onClick={() =>
+                                      setSubOverride(row.key, sm.tableId, sub.key, field.id, undefined)
+                                    }
+                                  >
+                                    恢复自动带出
+                                  </Button>
+                                </div>
+                              ) : auto ? (
+                                <div className="sub-link-status">
+                                  <Tag size="small" color="green">
+                                    {sourceTag(resolved?.src ?? 'main')}
+                                  </Tag>
+                                </div>
+                              ) : null}
+                            </div>
+                          </td>
+                        );
+                      }
                       return (
                         <td key={field.id} className={isMissing ? 'missing' : undefined}>
                           {auto ? (
@@ -771,6 +882,12 @@ export function DocForm({ open, config, fields, onCancel, onSaved }: Props) {
                               userOptions={userOptionsOf(sm.tableId, field)}
                               linkTableId={field.linkTableId}
                               label={fieldLabel(field, cfgMap.get(field.id))}
+                              fallbackText={displayText(
+                                value,
+                                field,
+                                optionsOf(sm.tableId, field),
+                                userOptionsOf(sm.tableId, field),
+                              )}
                             />
                           )}
                         </td>
@@ -842,6 +959,17 @@ export function DocForm({ open, config, fields, onCancel, onSaved }: Props) {
                 <Banner
                   type="warning"
                   description={meta.warnings.join('；')}
+                  closeIcon={null}
+                  style={{ marginBottom: 12 }}
+                />
+              ) : null}
+
+              {mappingIssues.length ? (
+                <Banner
+                  type="warning"
+                  description={`以下字段未能按配置带出：${mappingIssues
+                    .map((it) => `${it.targetName}（${it.reason}）`)
+                    .join('；')}`}
                   closeIcon={null}
                   style={{ marginBottom: 12 }}
                 />

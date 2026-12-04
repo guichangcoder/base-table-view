@@ -1528,6 +1528,20 @@ p.cfg-hint {
   font-size: 12px;
 }
 
+/* 子表关联字段：选择器 + 带出/手动状态 */
+.sub-link-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.sub-link-status {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+}
+
 /* ---------------------------------------------------------------- 单据配置 */
 
 .doc-cfg-row {

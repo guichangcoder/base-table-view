@@ -136,6 +136,8 @@ export interface DocSubConfig {
   required?: string[];
   /** 子表目标字段 → 来源字段 映射 */
   mapping?: DocMapping;
+  /** 子表关联字段的搜索字段：字段 id → 目标表搜索字段 id（如客户编号） */
+  linkSearchFields?: Record<string, string[]>;
 }
 
 /**

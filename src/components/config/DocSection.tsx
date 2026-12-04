@@ -9,7 +9,7 @@ import type {
   TableMetaLite,
 } from '../../types';
 import { emptyDocConfig, updateDoc } from '../../utils/configOps';
-import { isEditableType, isLinkType, isReadonlyType, listFields } from '../../services/baseService';
+import { isEditableType, isLinkType, isReadonlyType, isSearchableType, listFields } from '../../services/baseService';
 
 interface Props {
   config: PluginData;
@@ -205,10 +205,16 @@ export function DocSection({ config, fields, tables, onChange }: Props) {
     onMapping: (next: DocMapping) => void,
   ) =>
     targets.map((target) => {
-      // 关联目标只能由关联来源写入（写入的是关联记录），非关联来源不列出，避免配了不生效
+      // 关联目标只能由关联来源写入（写入的是关联记录），且关联的数据表要一致，避免配了不生效
       const linkTarget = isLinkType(target.type);
       const pickSources = (list: FieldMetaLite[]) =>
-        linkTarget ? list.filter((f) => isLinkType(f.type)) : list;
+        linkTarget
+          ? list.filter(
+              (f) =>
+                isLinkType(f.type) &&
+                (!target.linkTableId || !f.linkTableId || f.linkTableId === target.linkTableId),
+            )
+          : list;
       const defaultFields = pickSources(groups.find((g) => g.src === defaultSrc)?.fields ?? []);
       const sameName = defaultFields.find((f) => f.name === target.name);
       return (
@@ -349,7 +355,16 @@ export function DocSection({ config, fields, tables, onChange }: Props) {
               const linkCandidates = subFields.filter(
                 (f) => isLinkType(f.type) && (!f.linkTableId || f.linkTableId === config.tableId),
               );
-              const targets = targetCandidates(subFields, sub.linkFieldId);
+              const targets = targetCandidates(subFields, sub.linkFieldId, true);
+              // 子表上指向客户档案的关联字段：可一键从合同的客户关联字段带出
+              const customerLinkTarget = customerTableId
+                ? targets.find((f) => isLinkType(f.type) && f.linkTableId === customerTableId)
+                : undefined;
+              const customerMapped =
+                !!customerLinkTarget &&
+                (sub.mapping?.items ?? []).some(
+                  (it) => it.to === customerLinkTarget.id && !!it.from,
+                );
               const tableName = tables.find((t) => t.id === sub.tableId)?.name ?? '未选择';
               return (
                 <div className="doc-sub-cfg" key={sub.tableId || `sub-${idx}`}>
@@ -414,13 +429,60 @@ export function DocSection({ config, fields, tables, onChange }: Props) {
                     />
                   </div>
 
+                  {customerLinkTarget ? (
+                    <div className="doc-cfg-row">
+                      <span className="doc-cfg-label">客户搜索字段</span>
+                      <Select
+                        multiple
+                        filter
+                        size="small"
+                        className="doc-cfg-input"
+                        maxTagCount={4}
+                        disabled={!customerFields.length}
+                        value={sub.linkSearchFields?.[customerLinkTarget.id] ?? []}
+                        placeholder="默认按客户名称搜索"
+                        optionList={customerFields
+                          .filter((f) => isSearchableType(f.type))
+                          .map((f) => ({ label: f.name, value: f.id }))}
+                        onChange={(v) =>
+                          updateSub(idx, {
+                            linkSearchFields: {
+                              ...(sub.linkSearchFields ?? {}),
+                              [customerLinkTarget.id]: Array.isArray(v) ? v.map(String) : [],
+                            },
+                          })
+                        }
+                      />
+                      <span className="cfg-hint">重名时可按客户编号等字段检索并区分展示</span>
+                    </div>
+                  ) : null}
+
                   <div className="doc-map">
                     <div className="doc-map-head">
                       <h3>带出字段</h3>
                       <span className="cfg-hint">
                         默认按主表字段同名自动带出，可逐项改为主表 / 合同 / 客户字段（含查找引用等只读字段、关联字段取其展示文本）或不带出；
-                        多值来源配到单选目标时，每个值生成一行
+                        多值来源配到单选目标时，每个值生成一行。子表上指向客户档案的关联字段（如「合同客户名称」）
+                        可指定来源为「合同：客户关联字段」，选中合同后自动带出客户，并允许在子表内手动改选。
                       </span>
+                      {customerLinkTarget && doc.customerFieldId && !customerMapped ? (
+                        <Button
+                          size="small"
+                          theme="outline"
+                          onClick={() =>
+                            updateSub(idx, {
+                              mapping: setMapping(
+                                sub.mapping,
+                                customerLinkTarget.id,
+                                `hop1|${doc.customerFieldId}`,
+                                'main',
+                              ),
+                            })
+                          }
+                        >
+                          一键带出合同客户
+                        </Button>
+                      ) : null}
                     </div>
                     {!sub.tableId ? (
                       <div className="cfg-empty">请先选择子表</div>

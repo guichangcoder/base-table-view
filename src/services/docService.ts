@@ -36,6 +36,8 @@ export interface DocSubMeta {
   fields: FieldMetaLite[];
   mapping?: DocMapping;
   required: string[];
+  /** 子表关联字段的搜索字段：字段 id → 搜索字段 id */
+  linkSearchFields?: Record<string, string[]>;
 }
 
 export interface DocMeta {
@@ -110,6 +112,7 @@ export async function loadDocMeta(
       fields,
       mapping: sub.mapping,
       required: sub.required ?? [],
+      linkSearchFields: sub.linkSearchFields,
     });
   }
   if (!subMetas.length) warnings.push('未配置可用的子表，新增页无法生成子表记录');
@@ -139,6 +142,13 @@ export interface ResolvedMap {
   from: FieldMetaLite;
 }
 
+/** 显式配置了来源但解析失败的目标字段（用于在表单/配置里明确提示，而不是静默不带出） */
+export interface MappingIssue {
+  targetId: string;
+  targetName: string;
+  reason: string;
+}
+
 /** 目标字段是否可以写入带出值 */
 function writableTarget(f: FieldMetaLite): boolean {
   return !f.unsupported && (isEditableType(f.type) || isLinkType(f.type));
@@ -155,15 +165,16 @@ function byName(fields: FieldMetaLite[]): Map<string, FieldMetaLite> {
 /**
  * 解析带出映射：人工配置 → 默认来源的同名匹配。
  * 目标字段可显式指定来源（main/hop1/hop2）；未配置时按 defaultSrc 同名匹配。
- * 关联类来源只能落到关联类目标，避免把关联值写进文本字段。
+ * 关联类来源只能落到关联类目标，且关联的数据表必须一致，避免把关联值写错表。
+ * 显式配置的来源解析失败时进 issues，不再静默跳过。
  */
-export function resolveMapping(
+export function resolveMappingDetailed(
   targets: FieldMetaLite[],
   sources: SourceFields,
   mapping: DocMapping | undefined,
   defaultSrc: DocSource,
   skipTargetIds: string[] = [],
-): ResolvedMap[] {
+): { pairs: ResolvedMap[]; issues: MappingIssue[] } {
   const skip = new Set(skipTargetIds);
   const items = new Map(
     (mapping?.items ?? []).filter((it) => it && it.to).map((it) => [it.to, it]),
@@ -174,7 +185,8 @@ export function resolveMapping(
     hop2: byName(sources.hop2),
   };
 
-  const out: ResolvedMap[] = [];
+  const pairs: ResolvedMap[] = [];
+  const issues: MappingIssue[] = [];
   targets.forEach((to) => {
     if (skip.has(to.id) || !writableTarget(to)) return;
     const item = items.get(to.id);
@@ -184,6 +196,14 @@ export function resolveMapping(
       if (!item.from) return; // 显式不带出
       src = item.src;
       from = (sources[src] ?? []).find((f) => f.id === item.from);
+      if (!from) {
+        issues.push({
+          targetId: to.id,
+          targetName: to.name,
+          reason: '配置的来源字段不存在，可能已被删除或改名',
+        });
+        return;
+      }
     } else {
       src = defaultSrc;
       from = named[defaultSrc].get(to.name);
@@ -191,10 +211,32 @@ export function resolveMapping(
     if (!from) return;
     // 目标为关联字段时来源必须是关联字段（不能把文本值写进关联字段）；
     // 反向允许：关联来源的展示文本可带出到文本 / 单选等目标。
-    if (isLinkType(to.type) && !isLinkType(from.type)) return;
-    out.push({ to, src, from });
+    if (isLinkType(to.type)) {
+      if (!isLinkType(from.type)) {
+        if (item) {
+          issues.push({
+            targetId: to.id,
+            targetName: to.name,
+            reason: '目标为关联字段，来源必须是关联字段',
+          });
+        }
+        return;
+      }
+      // 关联表不一致会把客户记录写进别的关联字段，直接判为不可用
+      if (to.linkTableId && from.linkTableId && to.linkTableId !== from.linkTableId) {
+        if (item) {
+          issues.push({
+            targetId: to.id,
+            targetName: to.name,
+            reason: '来源与目标关联的数据表不一致',
+          });
+        }
+        return;
+      }
+    }
+    pairs.push({ to, src, from });
   });
-  return out;
+  return { pairs, issues };
 }
 
 /** 合同/客户两级记录原始字段值 */
@@ -204,6 +246,10 @@ export interface DocSourceData {
   /** 人员类字段的展示文本（姓名），用于带出到普通字段时写入姓名而非用户 id */
   hop1Display?: Record<string, unknown>;
   hop2Display?: Record<string, unknown>;
+  /** 合同上关联的客户数量（>1 时表单提示只取第一个） */
+  hop2Count: number;
+  /** 客户记录读取失败的原因（用于提示“读取失败”而不是“未关联”） */
+  hop2Error?: string;
   /** 是否取到合同关联的客户记录 */
   hasHop2: boolean;
 }
@@ -228,15 +274,36 @@ export async function fetchDocFillData(
     meta.customerFieldId && meta.customerTableId
       ? extractLinkIds(contract.fields[meta.customerFieldId])
       : [];
-  if (!customerIds.length) return { hop1, hop1Display, hasHop2: false };
+  if (!customerIds.length) return { hop1, hop1Display, hop2Count: 0, hasHop2: false };
 
   try {
     const rows = await getRecordsByIds(meta.customerTableId, [customerIds[0]], userFieldIdsOf(meta.customerFields));
     const customer = rows[0];
-    if (!customer) return { hop1, hop1Display, hasHop2: false };
-    return { hop1, hop1Display, hop2: customer.fields, hop2Display: customer.display, hasHop2: true };
-  } catch {
-    return { hop1, hop1Display, hasHop2: false };
+    if (!customer) {
+      return {
+        hop1,
+        hop1Display,
+        hop2Count: customerIds.length,
+        hasHop2: false,
+        hop2Error: '未读取到客户记录',
+      };
+    }
+    return {
+      hop1,
+      hop1Display,
+      hop2: customer.fields,
+      hop2Display: customer.display,
+      hop2Count: customerIds.length,
+      hasHop2: true,
+    };
+  } catch (e) {
+    return {
+      hop1,
+      hop1Display,
+      hop2Count: customerIds.length,
+      hasHop2: false,
+      hop2Error: errMsg(e),
+    };
   }
 }
 
@@ -274,10 +341,15 @@ export function splitCellValues(raw: unknown): unknown[] {
   return [raw];
 }
 
-/** 子表可填字段：去掉指向主表的关联字段与其它关联字段 */
+/**
+ * 子表可填字段：去掉指向主表的关联字段。
+ * 其余关联字段（如「合同客户名称」指向客户表）保留：既可作为带出目标，也可手动改选。
+ */
 export function subTargets(sub: DocSubConfig | DocSubMeta, fields: FieldMetaLite[]): FieldMetaLite[] {
   return fields.filter(
     (f) =>
-      f.id !== sub.linkFieldId && !f.unsupported && isEditableType(f.type) && !isLinkType(f.type),
+      f.id !== sub.linkFieldId &&
+      !f.unsupported &&
+      (isEditableType(f.type) || isLinkType(f.type)),
   );
 }
