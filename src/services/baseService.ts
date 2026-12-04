@@ -166,8 +166,19 @@ async function resolveTable(tableId: string, errors: string[]): Promise<any | nu
   return null;
 }
 
+/** 宿主可能把字段类型返回成字符串（如 "DuplexLink"），统一归一成枚举值 */
+function normalizeFieldType(raw: unknown): number {
+  if (typeof raw === 'number' && Number.isFinite(raw)) return raw;
+  const text = String(raw ?? '').trim();
+  if (!text) return 0;
+  const numeric = Number(text);
+  if (Number.isFinite(numeric)) return numeric;
+  const mapped = (FieldType as any)[text];
+  return typeof mapped === 'number' ? mapped : 0;
+}
+
 function mapFieldMeta(m: any): FieldMetaLite {
-  const type = Number(m.type);
+  const type = normalizeFieldType(m.type);
   let prop = m.property ?? {};
   if (typeof prop === 'string') {
     try {

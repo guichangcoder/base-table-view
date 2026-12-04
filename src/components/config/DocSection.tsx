@@ -424,6 +424,19 @@ export function DocSection({ config, fields, tables, onChange }: Props) {
                   (it) => it.to === customerLinkTarget.id && !!it.from,
                 );
               const tableName = tables.find((t) => t.id === sub.tableId)?.name ?? '未选择';
+              // 未能进入「带出字段」的字段及原因：便于确认关联字段为何配置不了
+              const excludedFields = subFields
+                .filter((f) => f.id !== sub.linkFieldId && !targets.some((t) => t.id === f.id))
+                .map((f) => ({
+                  name: f.name,
+                  reason: !f.type
+                    ? '字段类型读取失败'
+                    : f.unsupported
+                      ? '字段类型不支持写入'
+                      : isReadonlyType(f.type)
+                        ? '只读字段（查找引用/公式等），无法写入'
+                        : '不支持写入的字段类型',
+                }));
               return (
                 <div className="doc-sub-cfg" key={sub.tableId || `sub-${idx}`}>
                   <div className="doc-sub-cfg-head">
@@ -486,6 +499,17 @@ export function DocSection({ config, fields, tables, onChange }: Props) {
                       }
                     />
                   </div>
+
+                  {excludedFields.length ? (
+                    <div className="doc-cfg-row">
+                      <span className="doc-cfg-label">不可带出字段</span>
+                      <span className="cfg-hint">
+                        {excludedFields
+                          .map((f) => `${f.name}：${f.reason}`)
+                          .join('；')}
+                      </span>
+                    </div>
+                  ) : null}
 
                   {sub.tableId && targets.some((f) => isLinkType(f.type)) ? (
                     <div className="doc-cfg-row doc-cfg-block">
