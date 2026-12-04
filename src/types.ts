@@ -140,6 +140,33 @@ export interface DocSubConfig {
   linkSearchFields?: Record<string, string[]>;
 }
 
+/** 级联关联字段的新建策略：草稿模式，提交单据时统一落库 */
+export interface LinkRuleCreate {
+  /** 是否允许在表单内新建候选记录 */
+  enabled: boolean;
+  /** 新建弹窗展示的目标表字段 id（勾选关键字段） */
+  fieldIds: string[];
+  /** 创建时自动把依赖值写入目标表关联字段，如 所属客户 ← 客户名称 */
+  preset?: Array<{ to: string; fromDependency: true }>;
+}
+
+/**
+ * 级联关联规则：本表关联字段的候选项由本行依赖字段决定。
+ * 例：子表「联系人」只能选择「客户名称」关联到的联系人。
+ */
+export interface LinkRule {
+  /** 规则所在表 id（子表 tableId） */
+  tableId: string;
+  /** 本表关联字段 id：联系人 / 地址 */
+  fieldId: string;
+  /** 依赖字段 id：本行客户名称（须为关联字段） */
+  dependsOn: string;
+  /** 候选表上用于匹配依赖的关联字段 id：联系人.所属客户 */
+  filterFieldId: string;
+  /** 新建策略（草稿模式） */
+  create?: LinkRuleCreate;
+}
+
 /**
  * 主子表单据（如「项目立项单」）新增页配置。
  * 合同字段按映射自动带出到主表并置只读；可配置多张子表，各自指定带出字段与来源。
@@ -156,6 +183,8 @@ export interface DocConfig {
   main?: DocMapping;
   /** 子表列表（可多张） */
   subs: DocSubConfig[];
+  /** 级联关联规则（子表关联字段按本行依赖字段过滤候选、支持内联新建） */
+  linkRules?: LinkRule[];
 }
 
 /** 持久化根对象（customConfig） */

@@ -475,12 +475,29 @@ async function linkSearchFieldsOf(
  */
 export async function listLinkCandidates(
   tableId: string,
-  options: { keyword?: string; recordIds?: string[]; limit?: number; searchFieldIds?: string[] } = {},
+  options: {
+    keyword?: string;
+    recordIds?: string[];
+    limit?: number;
+    searchFieldIds?: string[];
+    /** 附加筛选条件（级联关联：按依赖字段过滤候选） */
+    filterItems?: FilterItem[];
+  } = {},
 ): Promise<LinkCandidate[]> {
   if (!tableId) return [];
   const display = await displayFieldOf(tableId);
   if (!display) return [];
   const extras = await linkSearchFieldsOf(tableId, options.searchFieldIds, display.id);
+  const filterItems = options.filterItems ?? [];
+  // 筛选条件按字段类型构建，需要拿到条件字段的元信息
+  let filterFields: FieldMetaLite[] = [];
+  if (filterItems.length) {
+    const all = await listFieldsCached(tableId);
+    const need = new Set(filterItems.map((it) => it.fieldId));
+    filterFields = all.filter((f) => need.has(f.id));
+    // 级联条件字段已失效时返回空候选：宁可没得选，也不能退化成“显示全部”
+    if (filterFields.length < need.size) return [];
+  }
 
   const toCandidates = (rows: RecordRow[]): LinkCandidate[] =>
     rows
@@ -500,7 +517,8 @@ export async function listLinkCandidates(
     pageSize: Math.min(options.limit ?? LINK_CANDIDATE_LIMIT, MAX_PAGE_SIZE),
     keyword: options.keyword,
     searchFieldIds: [display.id, ...extras.map((f) => f.id)],
-    fields: [display, ...extras],
+    fields: [display, ...extras, ...filterFields],
+    filterItems,
   });
   return toCandidates(res.records);
 }

@@ -5,6 +5,7 @@ import type {
   DocSource,
   DocSubConfig,
   FieldMetaLite,
+  LinkRule,
   PluginData,
   TableMetaLite,
 } from '../../types';
@@ -96,6 +97,8 @@ export function DocSection({ config, fields, tables, onChange }: Props) {
   const [contractFields, setContractFields] = useState<FieldMetaLite[]>([]);
   const [customerFields, setCustomerFields] = useState<FieldMetaLite[]>([]);
   const [subFieldMap, setSubFieldMap] = useState<Record<string, FieldMetaLite[]>>({});
+  /** 子表关联字段指向的数据表字段（用于级联匹配字段、新建字段候选） */
+  const [linkTableFields, setLinkTableFields] = useState<Record<string, FieldMetaLite[]>>({});
   const [loading, setLoading] = useState(false);
 
   const fieldMap = useMemo(() => new Map(fields.map((f) => [f.id, f])), [fields]);
@@ -184,6 +187,61 @@ export function DocSection({ config, fields, tables, onChange }: Props) {
     patchSubs(subs.map((s, i) => (i === index ? { ...s, ...patch } : s)));
   const addSub = () => patchSubs([...subs, { tableId: '', linkFieldId: '' }]);
   const removeSub = (index: number) => patchSubs(subs.filter((_, i) => i !== index));
+
+  // 子表关联字段指向的表：读取字段用于「级联关联」配置
+  const subLinkTableKey = useMemo(() => {
+    const ids = new Set<string>();
+    Object.values(subFieldMap).forEach((list) =>
+      list.forEach((f) => {
+        if (isLinkType(f.type) && f.linkTableId) ids.add(f.linkTableId);
+      }),
+    );
+    return Array.from(ids).sort().join('|');
+  }, [subFieldMap]);
+
+  useEffect(() => {
+    const ids = subLinkTableKey.split('|').filter(Boolean);
+    if (!ids.length) {
+      setLinkTableFields({});
+      return;
+    }
+    let alive = true;
+    Promise.all(
+      ids.map((id) =>
+        listFields(id)
+          .then((list) => [id, list.filter((f) => !f.unsupported)] as const)
+          .catch(() => [id, [] as FieldMetaLite[]] as const),
+      ),
+    ).then((entries) => {
+      if (alive) setLinkTableFields(Object.fromEntries(entries));
+    });
+    return () => {
+      alive = false;
+    };
+  }, [subLinkTableKey]);
+
+  /** 更新/删除某张子表某个关联字段的级联规则；patch 为 null 表示删除 */
+  const updateRule = (
+    tableId: string,
+    fieldId: string,
+    patch: Partial<LinkRule> | null,
+  ) => {
+    const list = doc.linkRules ?? [];
+    const rest = list.filter((r) => !(r.tableId === tableId && r.fieldId === fieldId));
+    if (patch === null) {
+      onChange(updateDoc(config, { linkRules: rest }));
+      return;
+    }
+    const existing = list.find((r) => r.tableId === tableId && r.fieldId === fieldId);
+    onChange(
+      updateDoc(config, {
+        linkRules: [
+          ...rest,
+          { ...(existing ?? { tableId, fieldId, dependsOn: '', filterFieldId: '' }), ...patch },
+        ],
+      }),
+    );
+  };
 
   /** 可被带出的主表目标字段：去掉合同关联字段本身；关联字段也可作为目标（带出合同上的关联记录） */
   const mainTargets = targetCandidates(fields, doc.contractFieldId, true);
@@ -428,6 +486,156 @@ export function DocSection({ config, fields, tables, onChange }: Props) {
                       }
                     />
                   </div>
+
+                  {sub.tableId && targets.some((f) => isLinkType(f.type)) ? (
+                    <div className="doc-cfg-row doc-cfg-block">
+                      <span className="doc-cfg-label">级联关联</span>
+                      <div className="doc-cfg-input">
+                        {targets
+                          .filter((f) => isLinkType(f.type) && !!f.linkTableId)
+                          .map((lf) => {
+                            const rule = (doc.linkRules ?? []).find(
+                              (r) => r.tableId === sub.tableId && r.fieldId === lf.id,
+                            );
+                            const depOptions = subFields.filter(
+                              (f) =>
+                                isLinkType(f.type) &&
+                                f.id !== lf.id &&
+                                f.id !== sub.linkFieldId,
+                            );
+                            const depField = rule
+                              ? subFields.find((f) => f.id === rule.dependsOn)
+                              : undefined;
+                            const targetFields = linkTableFields[lf.linkTableId ?? ''] ?? [];
+                            const filterOptions = targetFields.filter(
+                              (f) =>
+                                isLinkType(f.type) &&
+                                (!depField?.linkTableId ||
+                                  f.linkTableId === depField.linkTableId),
+                            );
+                            const createOptions = targetFields.filter(
+                              (f) =>
+                                isEditableType(f.type) &&
+                                !f.unsupported &&
+                                f.id !== rule?.filterFieldId,
+                            );
+                            return (
+                              <div className="link-rule" key={lf.id}>
+                                <div className="link-rule-head">
+                                  <strong>{lf.name}</strong>
+                                  <span className="cfg-hint">候选项按本行客户过滤</span>
+                                </div>
+                                <div className="doc-cfg-row">
+                                  <span className="doc-cfg-label">依赖字段</span>
+                                  <Select
+                                    size="small"
+                                    filter
+                                    className="doc-cfg-input"
+                                    value={rule?.dependsOn ?? ''}
+                                    placeholder="选择本行的客户名称字段"
+                                    optionList={depOptions.map((f) => ({
+                                      label: f.name,
+                                      value: f.id,
+                                    }))}
+                                    onChange={(v) => {
+                                      const dependsOn = String(v ?? '');
+                                      if (!dependsOn) {
+                                        updateRule(sub.tableId, lf.id, null);
+                                        return;
+                                      }
+                                      updateRule(sub.tableId, lf.id, {
+                                        dependsOn,
+                                        filterFieldId: '',
+                                        create: undefined,
+                                      });
+                                    }}
+                                  />
+                                </div>
+                                {rule?.dependsOn ? (
+                                  <div className="doc-cfg-row">
+                                    <span className="doc-cfg-label">候选匹配字段</span>
+                                    <Select
+                                      size="small"
+                                      filter
+                                      className="doc-cfg-input"
+                                      value={rule.filterFieldId || ''}
+                                      placeholder="候选表上指向客户的关联字段"
+                                      optionList={filterOptions.map((f) => ({
+                                        label: f.name,
+                                        value: f.id,
+                                      }))}
+                                      onChange={(v) =>
+                                        updateRule(sub.tableId, lf.id, {
+                                          filterFieldId: String(v ?? ''),
+                                        })
+                                      }
+                                    />
+                                  </div>
+                                ) : null}
+                                {rule?.dependsOn && rule.filterFieldId ? (
+                                  <>
+                                    <div className="doc-cfg-row">
+                                      <span className="doc-cfg-label">允许新建</span>
+                                      <Switch
+                                        size="small"
+                                        checked={!!rule.create?.enabled}
+                                        onChange={(checked) =>
+                                          updateRule(sub.tableId, lf.id, {
+                                            create: checked
+                                              ? {
+                                                  enabled: true,
+                                                  fieldIds: [],
+                                                  preset: [
+                                                    {
+                                                      to: rule.filterFieldId,
+                                                      fromDependency: true,
+                                                    },
+                                                  ],
+                                                }
+                                              : undefined,
+                                          })
+                                        }
+                                      />
+                                      <span className="cfg-hint">
+                                        无可选项时在表单内新建，提交时落库
+                                      </span>
+                                    </div>
+                                    {rule.create?.enabled ? (
+                                      <div className="doc-cfg-row">
+                                        <span className="doc-cfg-label">新建字段</span>
+                                        <Select
+                                          multiple
+                                          filter
+                                          size="small"
+                                          className="doc-cfg-input"
+                                          maxTagCount={4}
+                                          value={rule.create.fieldIds}
+                                          placeholder="新建弹窗中填写的关键字段"
+                                          optionList={createOptions.map((f) => ({
+                                            label: f.name,
+                                            value: f.id,
+                                          }))}
+                                          onChange={(v) =>
+                                            updateRule(sub.tableId, lf.id, {
+                                              create: {
+                                                ...rule.create!,
+                                                fieldIds: Array.isArray(v)
+                                                  ? v.map(String)
+                                                  : [],
+                                              },
+                                            })
+                                          }
+                                        />
+                                      </div>
+                                    ) : null}
+                                  </>
+                                ) : null}
+                              </div>
+                            );
+                          })}
+                      </div>
+                    </div>
+                  ) : null}
 
                   {customerLinkTarget ? (
                     <div className="doc-cfg-row">

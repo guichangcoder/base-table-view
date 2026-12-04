@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Select } from '@douyinfe/semi-ui';
+import { Button, Select } from '@douyinfe/semi-ui';
+import type { FilterItem } from '../../types';
 import { listLinkCandidates, type LinkCandidate } from '../../services/recordService';
 
 interface Props {
@@ -12,6 +13,14 @@ interface Props {
   single?: boolean;
   /** 配置的搜索字段（如合同编号）：按这些字段远程搜索，并展示编号以区分重名 */
   searchFieldIds?: string[];
+  /** 级联筛选条件：由本行依赖字段决定候选范围 */
+  filterItems?: FilterItem[];
+  /** 草稿记录（提交时才落库）：作为可选项展示，值为临时 id */
+  drafts?: Array<{ value: string; label: string }>;
+  /** 提供后在下方展示「新建」入口 */
+  onCreate?: () => void;
+  createText?: string;
+  createDisabled?: boolean;
 }
 
 const SEARCH_DEBOUNCE = 300;
@@ -36,12 +45,19 @@ export function LinkFieldSelect({
   disabled,
   single,
   searchFieldIds,
+  filterItems,
+  drafts,
+  onCreate,
+  createText = '新建',
+  createDisabled,
 }: Props) {
   const [candidates, setCandidates] = useState<LinkCandidate[]>([]);
   const [labels, setLabels] = useState<Record<string, string>>({});
   const [loading, setLoading] = useState(false);
   const timer = useRef<number | undefined>(undefined);
   const alive = useRef(true);
+  /** 请求序号：级联条件快速变化时丢弃过期响应，避免旧候选覆盖新候选 */
+  const seq = useRef(0);
 
   /** 候选与已知标题一起更新：搜索结果被替换后，已选项仍能显示标题 */
   const updateCandidates = (list: LinkCandidate[]) => {
@@ -64,33 +80,41 @@ export function LinkFieldSelect({
   }, []);
 
   const searchKey = (searchFieldIds ?? []).join(',');
+  const filterKey = JSON.stringify(filterItems ?? []);
 
-  // 打开表单：先拉一批候选
+  // 打开表单 / 级联条件变化：重新拉候选
   useEffect(() => {
     if (!tableId) return;
     let active = true;
+    const mySeq = ++seq.current;
     setLoading(true);
-    listLinkCandidates(tableId, { limit: OPTION_LIMIT, searchFieldIds })
+    listLinkCandidates(tableId, { limit: OPTION_LIMIT, searchFieldIds, filterItems })
       .then((list) => {
-        if (active && alive.current) updateCandidates(list);
+        if (active && alive.current && mySeq === seq.current) updateCandidates(list);
       })
       .catch(() => undefined)
       .finally(() => {
-        if (active) setLoading(false);
+        if (active && mySeq === seq.current) setLoading(false);
       });
     return () => {
       active = false;
     };
-    // searchFieldIds 用字符串化后的 searchKey 作为依赖
+    // searchFieldIds / filterItems 用字符串化后的 key 作为依赖
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [tableId, searchKey]);
+  }, [tableId, searchKey, filterKey]);
 
   // 已选记录标题回显：值来源可能是编辑态、草稿或前一次打开的表单
   const selectedKey = value.join(',');
+  const draftKey = (drafts ?? []).map((d) => d.value).join(',');
   useEffect(() => {
     if (!tableId) return;
     const known = new Set(candidates.map((c) => c.id));
-    const missing = selectedKey ? selectedKey.split(',').filter((id) => id && !known.has(id) && !labels[id]) : [];
+    const draftSet = new Set((drafts ?? []).map((d) => d.value));
+    const missing = selectedKey
+      ? selectedKey
+          .split(',')
+          .filter((id) => id && !known.has(id) && !labels[id] && !draftSet.has(id))
+      : [];
     if (!missing.length) return;
     let active = true;
     listLinkCandidates(tableId, { recordIds: missing, searchFieldIds })
@@ -110,11 +134,13 @@ export function LinkFieldSelect({
     };
     // candidates / labels 仅用于跳过已缓存项，变化时无需重新拉取已选标题
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [tableId, selectedKey]);
+  }, [tableId, selectedKey, draftKey]);
 
   const options = useMemo(() => {
     const map = new Map<string, string>();
     candidates.forEach((c) => map.set(c.id, labelOf(c)));
+    // 草稿记录始终保留：远程搜索结果替换候选后，已新建待保存的记录不能丢了
+    (drafts ?? []).forEach((d) => map.set(d.value, d.label));
     Object.entries(labels).forEach(([id, name]) => {
       if (!map.has(id)) map.set(id, name || FALLBACK_LABEL);
     });
@@ -122,41 +148,56 @@ export function LinkFieldSelect({
       if (!map.has(id)) map.set(id, FALLBACK_LABEL);
     });
     return Array.from(map, ([id, name]) => ({ value: id, label: name }));
-  }, [candidates, labels, value]);
+  }, [candidates, labels, value, drafts]);
 
   const handleSearch = (keyword: string) => {
     if (timer.current) window.clearTimeout(timer.current);
     timer.current = window.setTimeout(() => {
+      const mySeq = ++seq.current;
       setLoading(true);
-      listLinkCandidates(tableId, { keyword, limit: OPTION_LIMIT, searchFieldIds })
+      listLinkCandidates(tableId, { keyword, limit: OPTION_LIMIT, searchFieldIds, filterItems })
         .then((list) => {
-          if (alive.current) updateCandidates(list);
+          if (alive.current && mySeq === seq.current) updateCandidates(list);
         })
         .catch(() => undefined)
         .finally(() => {
-          if (alive.current) setLoading(false);
+          if (alive.current && mySeq === seq.current) setLoading(false);
         });
     }, SEARCH_DEBOUNCE);
   };
 
   return (
-    <Select
-      multiple={!single}
-      remote
-      filter
-      showClear
-      maxTagCount={single ? undefined : 4}
-      style={{ width: '100%' }}
-      disabled={disabled}
-      loading={loading}
-      value={single ? value[0] ?? '' : value}
-      placeholder="搜索并选择关联记录"
-      optionList={options}
-      onSearch={handleSearch}
-      onChange={(v) => {
-        if (single) onChange(v === undefined || v === null || v === '' ? [] : [String(v)]);
-        else onChange(Array.isArray(v) ? v.map(String) : []);
-      }}
-    />
+    <div className="link-select-wrap">
+      <Select
+        multiple={!single}
+        remote
+        filter
+        showClear
+        maxTagCount={single ? undefined : 4}
+        style={{ width: '100%' }}
+        disabled={disabled}
+        loading={loading}
+        value={single ? value[0] ?? '' : value}
+        placeholder="搜索并选择关联记录"
+        optionList={options}
+        onSearch={handleSearch}
+        onChange={(v) => {
+          if (single) onChange(v === undefined || v === null || v === '' ? [] : [String(v)]);
+          else onChange(Array.isArray(v) ? v.map(String) : []);
+        }}
+      />
+      {onCreate ? (
+        <div className="link-create-row">
+          <Button
+            theme="borderless"
+            size="small"
+            disabled={disabled || createDisabled}
+            onClick={onCreate}
+          >
+            + {createText}
+          </Button>
+        </div>
+      ) : null}
+    </div>
   );
 }

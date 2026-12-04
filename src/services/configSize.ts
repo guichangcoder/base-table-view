@@ -10,6 +10,7 @@ import {
   type DocSubConfig,
   type HttpBodyFormat,
   type HttpPair,
+  type LinkRule,
   type PluginData,
   type FieldConfig,
   type GroupConfig,
@@ -157,6 +158,27 @@ function compactSub(s: DocSubConfig): DocSubConfig | undefined {
   if (required.length) out.required = required;
   const mapping = compactMapping(s.mapping);
   if (mapping) out.mapping = mapping;
+  const search = Object.entries(s.linkSearchFields ?? {})
+    .filter(([fieldId, ids]) => !!fieldId && Array.isArray(ids) && ids.length > 0)
+    .map(([fieldId, ids]) => [fieldId, ids.filter(Boolean)] as const);
+  if (search.length) out.linkSearchFields = Object.fromEntries(search);
+  return out;
+}
+
+function compactLinkRule(r: LinkRule): LinkRule | undefined {
+  if (!r || !r.tableId || !r.fieldId || !r.dependsOn || !r.filterFieldId) return undefined;
+  const out: LinkRule = {
+    tableId: r.tableId,
+    fieldId: r.fieldId,
+    dependsOn: r.dependsOn,
+    filterFieldId: r.filterFieldId,
+  };
+  if (r.create?.enabled) {
+    const fieldIds = Array.from(new Set((r.create.fieldIds ?? []).filter(Boolean)));
+    const preset = (r.create.preset ?? []).filter((p) => !!p && !!p.to);
+    out.create = { enabled: true, fieldIds };
+    if (preset.length) out.create.preset = preset.map((p) => ({ to: p.to, fromDependency: true }));
+  }
   return out;
 }
 
@@ -172,6 +194,10 @@ function compactDoc(d?: DocConfig): DocConfig | undefined {
   if (d.customerFieldId) out.customerFieldId = d.customerFieldId;
   const main = compactMapping(d.main);
   if (main) out.main = main;
+  const rules = (d.linkRules ?? [])
+    .map(compactLinkRule)
+    .filter((r): r is LinkRule => !!r && subs.some((s) => s.tableId === r.tableId));
+  if (rules.length) out.linkRules = rules;
   return out;
 }
 
@@ -278,12 +304,40 @@ function hydrateSub(raw: unknown): DocSubConfig | undefined {
   if (!raw || typeof raw !== 'object') return undefined;
   const s = raw as Partial<DocSubConfig>;
   if (!s.tableId) return undefined;
+  const search: Record<string, string[]> = {};
+  if (s.linkSearchFields && typeof s.linkSearchFields === 'object') {
+    Object.entries(s.linkSearchFields).forEach(([fieldId, ids]) => {
+      if (fieldId && Array.isArray(ids)) search[fieldId] = ids.map(String).filter(Boolean);
+    });
+  }
   return {
     tableId: String(s.tableId),
     linkFieldId: typeof s.linkFieldId === 'string' ? s.linkFieldId : '',
     required: Array.isArray(s.required) ? s.required.map(String).filter(Boolean) : [],
     mapping: hydrateMapping(s.mapping, 'main'),
+    ...(Object.keys(search).length ? { linkSearchFields: search } : {}),
   };
+}
+
+function hydrateLinkRule(raw: unknown): LinkRule | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const r = raw as Partial<LinkRule>;
+  const tableId = typeof r.tableId === 'string' ? r.tableId : '';
+  const fieldId = typeof r.fieldId === 'string' ? r.fieldId : '';
+  const dependsOn = typeof r.dependsOn === 'string' ? r.dependsOn : '';
+  const filterFieldId = typeof r.filterFieldId === 'string' ? r.filterFieldId : '';
+  if (!tableId || !fieldId || !dependsOn || !filterFieldId) return undefined;
+  const out: LinkRule = { tableId, fieldId, dependsOn, filterFieldId };
+  if (r.create?.enabled) {
+    out.create = {
+      enabled: true,
+      fieldIds: Array.isArray(r.create.fieldIds) ? r.create.fieldIds.map(String).filter(Boolean) : [],
+      ...(Array.isArray(r.create.preset) && r.create.preset.length
+        ? { preset: r.create.preset.filter((p) => !!p?.to).map((p) => ({ to: String(p.to), fromDependency: true as const })) }
+        : {}),
+    };
+  }
+  return out;
 }
 
 function hydrateDoc(raw: unknown): DocConfig | undefined {
@@ -315,6 +369,13 @@ function hydrateDoc(raw: unknown): DocConfig | undefined {
     customerFieldId: typeof d.customerFieldId === 'string' ? d.customerFieldId : undefined,
     main: hydrateMapping(d.main, 'hop1'),
     subs,
+    ...(Array.isArray(d.linkRules) && d.linkRules.length
+      ? {
+          linkRules: d.linkRules
+            .map(hydrateLinkRule)
+            .filter((r): r is LinkRule => !!r && subs.some((s) => s.tableId === r.tableId)),
+        }
+      : {}),
   };
 }
 

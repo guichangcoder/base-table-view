@@ -1535,6 +1535,18 @@ p.cfg-hint {
   gap: 4px;
 }
 
+.link-select-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.link-create-row {
+  display: flex;
+  justify-content: flex-start;
+}
+
 .sub-link-status {
   display: flex;
   align-items: center;
@@ -1556,6 +1568,32 @@ p.cfg-hint {
   width: 96px;
   font-size: 12px;
   color: var(--c-text-2);
+}
+
+/* 级联关联规则编辑 */
+.doc-cfg-block {
+  align-items: flex-start;
+}
+
+.link-rule {
+  border: 1px solid var(--c-border);
+  border-radius: 6px;
+  padding: 8px 10px;
+  margin-bottom: 8px;
+  background: var(--c-bg);
+}
+
+.link-rule-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+  font-size: 12px;
+}
+
+.link-rule-head strong {
+  font-size: 13px;
+  color: var(--c-text);
 }
 
 .doc-cfg-input {
