@@ -10,6 +10,7 @@ import { isLinkType, loadViewMeta } from '../../services/baseService';
 import {
   extractLinkIds,
   getRecordsByIds,
+  listLinkCandidates,
   listRecords,
   userFieldIdsOf,
 } from '../../services/recordService';
@@ -86,6 +87,8 @@ function SubTableBlock({
 }) {
   const [cols, setCols] = useState<FieldMetaLite[]>([]);
   const [rows, setRows] = useState<RecordRow[]>([]);
+  /** 关联字段 id → (关联记录 id → 展示名称)：子表关联列按名称展示，不暴露记录 id */
+  const [linkLabels, setLinkLabels] = useState<Record<string, Record<string, string>>>({});
   const [tableName, setTableName] = useState('');
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
@@ -133,6 +136,29 @@ function SubTableBlock({
       }
       if (!alive) return;
       setRows(records);
+
+      // 关联列：批量把 recordId 换成名称，避免展示成空白或记录 id
+      const linkCols = usable.filter((f) => isLinkType(f.type) && !!f.linkTableId);
+      if (!linkCols.length) {
+        if (alive) setLinkLabels({});
+        return;
+      }
+      const labels: Record<string, Record<string, string>> = {};
+      await Promise.all(
+        linkCols.map(async (f) => {
+          const ids = Array.from(
+            new Set(records.flatMap((r) => extractLinkIds(r.fields[f.id]))),
+          );
+          if (!ids.length) return;
+          const list = await listLinkCandidates(f.linkTableId as string, {
+            recordIds: ids,
+          }).catch(() => []);
+          labels[f.id] = Object.fromEntries(
+            list.map((c) => [c.id, c.hint ? `${c.name}（${c.hint}）` : c.name]),
+          );
+        }),
+      );
+      if (alive) setLinkLabels(labels);
     })()
       .catch((e) => {
         if (alive) setError(String((e as Error)?.message ?? e));
@@ -178,7 +204,13 @@ function SubTableBlock({
                 <tr key={row.recordId}>
                   <td className="sub-col-index">{i + 1}</td>
                   {cols.map((c) => {
-                    const text = formatCellValue(displayCell(row, c.id), c);
+                    const raw = displayCell(row, c.id);
+                    const text = isLinkType(c.type)
+                      ? extractLinkIds(raw)
+                          .map((id) => linkLabels[c.id]?.[id])
+                          .filter(Boolean)
+                          .join('、')
+                      : formatCellValue(raw, c);
                     return (
                       <td key={c.id} title={text}>
                         {text || '—'}
