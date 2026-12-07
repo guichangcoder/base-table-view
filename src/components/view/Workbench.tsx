@@ -137,6 +137,10 @@ export function Workbench({ config }: Props) {
   const [form, setForm] = useState<{ mode: 'create' | 'edit' } | null>(null);
   /** 主子表单据新增页（配置了单据后可用） */
   const [docOpen, setDocOpen] = useState(false);
+  /** 单据编辑态：与新增页同一套排版，含子表行编辑 */
+  const [docEdit, setDocEdit] = useState<RecordRow | null>(null);
+  /** 详情刷新计数：编辑保存后强制重挂详情，子表内容同步刷新 */
+  const [detailVersion, setDetailVersion] = useState(0);
   const [saving, setSaving] = useState(false);
   /** 首屏列表就绪的数据表 id：草稿恢复要等列表就绪，避免恢复结果被首屏刷新覆盖 */
   const [readyTableId, setReadyTableId] = useState('');
@@ -481,12 +485,15 @@ export function Workbench({ config }: Props) {
     }
 
     const recordId = draft.recordId;
-    const openEdit = () => {
+    const openEdit = (row: RecordRow) => {
       setSelectedId(recordId);
-      setForm({ mode: 'edit' });
+      // 配置了单据时，编辑走与新增单据相同的排版（含子表编辑）
+      if (docReady(config.doc)) setDocEdit(row);
+      else setForm({ mode: 'edit' });
     };
-    if (records.some((r) => r.recordId === recordId)) {
-      openEdit();
+    const hit = records.find((r) => r.recordId === recordId);
+    if (hit) {
+      openEdit(hit);
       return;
     }
     // 记录不在当前列表（被筛选掉或未加载到）时单独取一次
@@ -496,7 +503,7 @@ export function Workbench({ config }: Props) {
         setRecords((prev) =>
           prev.some((r) => r.recordId === recordId) ? prev : [row, ...prev],
         );
-        openEdit();
+        openEdit(row);
       })
       .catch(() => {
         // 记录已被删除：草稿失去归属，清掉避免下次继续弹出
@@ -880,7 +887,13 @@ export function Workbench({ config }: Props) {
               刷新
             </Button>
             {selected ? (
-              <Button onClick={() => setForm({ mode: 'edit' })}>编辑</Button>
+              <Button
+                onClick={() =>
+                  docReady(config.doc) ? setDocEdit(selected) : setForm({ mode: 'edit' })
+                }
+              >
+                编辑
+              </Button>
             ) : null}
             {docReady(config.doc) ? (
               <Button theme="solid" type="primary" onClick={() => setDocOpen(true)}>
@@ -892,6 +905,7 @@ export function Workbench({ config }: Props) {
 
         <div className="wb-detail">
           <RecordDetail
+            key={`${selected?.recordId ?? ''}:${detailVersion}`}
             config={config}
             fields={fields}
             record={selected}
@@ -922,6 +936,25 @@ export function Workbench({ config }: Props) {
             Toast.success(msg);
             setDocOpen(false);
             void fetchPage(true);
+          }}
+        />
+      ) : null}
+
+      {docReady(config.doc) ? (
+        <DocForm
+          open={!!docEdit}
+          mode="edit"
+          record={docEdit}
+          config={config}
+          fields={fields}
+          onCancel={() => setDocEdit(null)}
+          onSaved={(msg) => {
+            const recordId = docEdit?.recordId;
+            Toast.success(msg);
+            setDocEdit(null);
+            // 子表也在编辑页改过：重挂详情并回读该记录
+            setDetailVersion((v) => v + 1);
+            if (recordId) void refreshRecord(recordId);
           }}
         />
       ) : null}

@@ -7,6 +7,7 @@ import type {
   DocSource,
   FilterItem,
   LinkRule,
+  RecordRow,
 } from '../../types';
 import { uid, visibleFieldIds } from '../../utils/configOps';
 import { fieldLabel } from '../../utils/validator';
@@ -31,7 +32,12 @@ import {
 import {
   addRecord,
   deleteRecord,
+  extractLinkIds,
+  getRecordsByIds,
+  listRecords,
   listUserCandidates,
+  updateRecord,
+  userFieldIdsOf,
   type UserCandidate,
 } from '../../services/recordService';
 import {
@@ -59,6 +65,8 @@ const TEMP_PREFIX = 'tmp:';
 
 interface SubRowState {
   key: string;
+  /** 已存在于数据表的子记录 id；空表示本次新增、保存时才落库 */
+  recordId?: string;
   /** 用户填写的值 */
   values: Record<string, FormValue>;
   /** 多值来源拆分后按行带入的只读值（如合同产品线：一个值一行） */
@@ -77,6 +85,8 @@ interface MainRowState {
   auto: Record<string, unknown>;
   /** 两级来源记录原始值（供子表按来源取数） */
   sourceData: DocSourceData | null;
+  /** 是否按映射实时重算子表值：编辑态载入的历史值保持原样，改合同后才重新带出 */
+  derive: boolean;
   loading: boolean;
   fillError: string;
   /** 子表 tableId → 行列表 */
@@ -109,6 +119,10 @@ interface DraftFormState {
 
 interface Props {
   open: boolean;
+  /** create = 单据新增；edit = 编辑已有记录（与新增页同一套排版，含子表行编辑） */
+  mode?: 'create' | 'edit';
+  /** 编辑态要修改的主表记录 */
+  record?: RecordRow | null;
   config: PluginData;
   fields: FieldMetaLite[];
   onCancel: () => void;
@@ -204,21 +218,135 @@ function sourceTag(src: DocSource): string {
   return '客户带出';
 }
 
+/** 主表记录里指向子表的关联字段（反向关联）保存的子记录 id */
+function reverseChildIds(
+  mainFields: FieldMetaLite[],
+  record: RecordRow,
+  subTableId: string,
+): { hasReverse: boolean; ids: string[] } {
+  const links = mainFields.filter((f) => isLinkType(f.type) && f.linkTableId === subTableId);
+  const ids: string[] = [];
+  links.forEach((f) =>
+    extractLinkIds(record.fields[f.id]).forEach((id) => {
+      if (!ids.includes(id)) ids.push(id);
+    }),
+  );
+  return { hasReverse: links.length > 0, ids };
+}
+
+/** 分页扫描子表，按关联单元格值本地匹配（宿主不支持关联字段筛选时的兜底） */
+async function scanSubRecords(
+  sub: { tableId: string; linkFieldId: string; fields: FieldMetaLite[] },
+  recordId: string,
+): Promise<RecordRow[]> {
+  const rows: RecordRow[] = [];
+  let pageToken: number | undefined;
+  for (let i = 0; i < 10; i += 1) {
+    const page = await listRecords(sub.tableId, {
+      pageSize: 200,
+      ...(typeof pageToken === 'number' ? { pageToken } : {}),
+      fields: sub.fields,
+      withDisplay: true,
+    });
+    rows.push(
+      ...page.records.filter((r) => extractLinkIds(r.fields[sub.linkFieldId]).includes(recordId)),
+    );
+    if (!page.hasMore || typeof page.pageToken !== 'number') break;
+    pageToken = page.pageToken;
+  }
+  return rows;
+}
+
+/** 读取某张子表里归属当前主表记录的记录：反向关联优先，其次按关联字段筛选，最后分页扫描 */
+async function fetchSubRecords(
+  sm: DocSubMeta,
+  record: RecordRow,
+  mainFields: FieldMetaLite[],
+): Promise<RecordRow[]> {
+  const reverse = reverseChildIds(mainFields, record, sm.tableId);
+  if (reverse.hasReverse) {
+    return reverse.ids.length
+      ? getRecordsByIds(sm.tableId, reverse.ids, userFieldIdsOf(sm.fields))
+      : [];
+  }
+  try {
+    const res = await listRecords(sm.tableId, {
+      pageSize: 200,
+      filterItems: [{ fieldId: sm.linkFieldId, operator: 'contains', value: record.recordId }],
+      fields: sm.fields,
+      withDisplay: true,
+    });
+    return res.records;
+  } catch (e) {
+    console.warn('[DocForm] 子表关联筛选失败，改为分页本地匹配:', e);
+    return scanSubRecords(sm, record.recordId);
+  }
+}
+
+/** 收集子表行里仍被引用的草稿临时 id（用户新建后又清除的不落库） */
+function referencedDraftIds(
+  rows: MainRowState[],
+  drafts: Record<string, DraftRecord>,
+): Set<string> {
+  const refs = new Set<string>();
+  rows.forEach((row) =>
+    Object.values(row.subs).forEach((list) =>
+      list.forEach((sub) => {
+        [sub.values, sub.overrides, sub.preset].forEach((obj) => {
+          Object.values(obj ?? {}).forEach((v) => {
+            (Array.isArray(v) ? v : [v]).forEach((x) => {
+              if (typeof x === 'string' && drafts[x]) refs.add(x);
+            });
+          });
+        });
+      }),
+    ),
+  );
+  return refs;
+}
+
+/** 草稿临时 id → 真实记录 id；替换不到的直接丢弃，绝不把 tmp: 写入宿主 */
+function resolveTempIds(
+  value: FormValue | undefined,
+  tempMap: Map<string, string>,
+): FormValue | undefined {
+  if (!Array.isArray(value)) return value;
+  const out = value.map((v) => {
+    const id = String(v);
+    if (!id.startsWith(TEMP_PREFIX)) return v;
+    return tempMap.get(id) ?? '';
+  });
+  return out.filter((v) => v !== '') as FormValue;
+}
+
 /**
  * 主子表单据新增页（如「项目立项单」）：
  * 选择合同 → 合同/客户字段带出到主表并置只读；每张子表自动新增 1 行，
  * 子表字段可按配置从主表值 / 合同记录 / 客户记录带出，其余字段由用户录入。
  * 支持逐条累加多条主表记录，保存时先主后子，任一步失败则补偿回滚。
  */
-export function DocForm({ open, config, fields, onCancel, onSaved }: Props) {
+export function DocForm({
+  open,
+  mode = 'create',
+  record = null,
+  config,
+  fields,
+  onCancel,
+  onSaved,
+}: Props) {
   const doc = config.doc;
   const ready = docReady(doc);
+  const editing = mode === 'edit' && !!record;
 
   const [meta, setMeta] = useState<DocMeta | null>(null);
   const [metaLoading, setMetaLoading] = useState(false);
   const [metaError, setMetaError] = useState('');
   const [rows, setRows] = useState<MainRowState[]>([]);
   const [saving, setSaving] = useState(false);
+  /** 编辑态正在读取已关联的子表记录 */
+  const [subsLoading, setSubsLoading] = useState(false);
+  /** 编辑态被删除的已有子表记录：保存时统一删除 */
+  const [removedSubs, setRemovedSubs] = useState<Array<{ tableId: string; recordId: string }>>([]);
   const [missing, setMissing] = useState<Record<string, string>>({});
   /** 表单内新建的关联记录草稿（tempId → 草稿），提交时统一落库 */
   const [drafts, setDrafts] = useState<Record<string, DraftRecord>>({});
@@ -436,20 +564,78 @@ export function DocForm({ open, config, fields, onCancel, onSaved }: Props) {
     values: {},
     auto: {},
     sourceData: null,
+    derive: true,
     loading: false,
     fillError: '',
     subs: emptySubs(),
   });
 
-  // 打开即给一行空白主表记录（E0/E2：每次只追加一条，由用户逐条新增）
+  /** 编辑态：用已有记录初始化主表行（历史值按普通值载入，不再强行重算映射） */
+  const editMainRow = (row: RecordRow): MainRowState => {
+    const values: Record<string, FormValue> = {};
+    mainDisplay.forEach((f) => {
+      values[f.id] = toFormValue(row.fields?.[f.id], f);
+    });
+    const contractIds = contractField ? extractLinkIds(row.fields?.[contractField.id]) : [];
+    return {
+      key: uid('m'),
+      contractId: contractIds[0] ?? '',
+      values,
+      auto: {},
+      sourceData: null,
+      derive: false,
+      loading: false,
+      fillError: '',
+      subs: {},
+    };
+  };
+
+  // 打开时初始化：新增态给一行空白主表记录；编辑态载入已有记录与子表记录
   useEffect(() => {
     if (!open || !meta) return;
-    setRows([newMainRow()]);
     setMissing({});
     setDrafts({});
     setDraftForm(null);
+    setRemovedSubs([]);
+
+    if (mode === 'edit' && record) {
+      const base = editMainRow(record);
+      setRows([base]);
+      let alive = true;
+      setSubsLoading(true);
+      (async () => {
+        const out: Record<string, SubRowState[]> = {};
+        for (const sm of meta.subMetas) {
+          const targets = subTargetMap.get(sm.tableId) ?? [];
+          const list = await fetchSubRecords(sm, record, fields);
+          out[sm.tableId] = list.map((rec) => {
+            const values: Record<string, FormValue> = {};
+            targets.forEach((f) => {
+              values[f.id] = toFormValue(rec.fields?.[f.id], f);
+            });
+            return { key: uid('s'), recordId: rec.recordId, values };
+          });
+        }
+        if (!alive) return;
+        setRows((prev) =>
+          prev.map((r) => (r.key === base.key ? { ...r, subs: out } : r)),
+        );
+      })()
+        .catch((e) => {
+          if (alive) Toast.error(`读取子表记录失败：${errMsg(e)}`);
+        })
+        .finally(() => {
+          if (alive) setSubsLoading(false);
+        });
+      return () => {
+        alive = false;
+      };
+    }
+
+    setRows([newMainRow()]);
+    setSubsLoading(false);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, meta]);
+  }, [open, meta, mode, record?.recordId]);
 
   if (!open) return null;
 
@@ -545,6 +731,8 @@ export function DocForm({ open, config, fields, onCancel, onSaved }: Props) {
     resolved: ResolvedMap | undefined,
   ): { value: FormValue | undefined; auto: boolean } => {
     if (!resolved) return { value: sub.values[field.id], auto: false };
+    // 编辑态载入的历史子表值保持原样，只有用户改了合同才按新来源重新带出
+    if (!row.derive) return { value: sub.values[field.id], auto: false };
     if (resolved.src === 'hop1' || resolved.src === 'hop2') {
       const rawRow = resolved.src === 'hop1' ? row.sourceData?.hop1 : row.sourceData?.hop2;
       const dispRow =
@@ -825,7 +1013,13 @@ export function DocForm({ open, config, fields, onCancel, onSaved }: Props) {
   const handleContractChange = async (rowKey: string, contractId: string) => {
     patchRow(rowKey, { contractId, loading: !!contractId, fillError: '' });
     if (!contractId || !meta) {
-      patchRow(rowKey, { auto: {}, sourceData: null, subs: buildSubRows(null), loading: false });
+      patchRow(rowKey, {
+        auto: {},
+        sourceData: null,
+        derive: false,
+        ...(editing ? {} : { subs: buildSubRows(null) }),
+        loading: false,
+      });
       return;
     }
     try {
@@ -839,7 +1033,9 @@ export function DocForm({ open, config, fields, onCancel, onSaved }: Props) {
       patchRow(rowKey, {
         auto: collectAuto(mainPairs, data),
         sourceData: data,
-        subs: buildSubRows(data),
+        // 编辑态换合同后按新合同重新带出，但保留用户已录入/已存在的子表行
+        ...(editing ? {} : { subs: buildSubRows(data) }),
+        derive: true,
         loading: false,
         fillError: hints.join('；'),
       });
@@ -848,10 +1044,92 @@ export function DocForm({ open, config, fields, onCancel, onSaved }: Props) {
       patchRow(rowKey, {
         auto: {},
         sourceData: null,
-        subs: buildSubRows(null),
+        ...(editing ? {} : { subs: buildSubRows(null) }),
+        derive: editing,
         loading: false,
         fillError: `合同信息带出失败：${errMsg(e)}，请手动填写`,
       });
+    }
+  };
+
+  /** 编辑态保存：更新主表，子表已有行更新、新增行创建、被删除的行落库删除 */
+  const saveEdit = async (target: RecordRow) => {
+    if (!meta) return;
+    const row = rows[0];
+    if (!row) return;
+    const tableId = config.tableId as string;
+    setSaving(true);
+    try {
+      // 表单内新建的关联记录（草稿）在保存时统一落库，并把临时 id 换成真实 id
+      const tempMap = new Map<string, string>();
+      for (const tempId of referencedDraftIds(rows, drafts)) {
+        const draft = drafts[tempId];
+        const realId = await addRecord(draft.tableId, draft.payload);
+        tempMap.set(tempId, realId);
+      }
+
+      const mainPayload: Record<string, unknown> = {};
+      mainDisplay.forEach((f) => {
+        // 配置关闭「可编辑」的字段不写回：保持数据表里的原值
+        if (cfgMap.get(f.id)?.readonly === true && row.auto[f.id] === undefined) return;
+        const built = buildFieldValue(
+          f.type,
+          optionIdValue(mainValueOf(row, f), f, optionsOf(config.tableId, f)),
+          f.linkTableId,
+        );
+        if (built !== undefined) mainPayload[f.id] = built;
+      });
+      if (contractField && row.contractId) {
+        const link = buildFieldValue(contractField.type, [row.contractId], contractField.linkTableId);
+        if (link !== undefined) mainPayload[contractField.id] = link;
+      }
+      if (Object.keys(mainPayload).length) {
+        await updateRecord(tableId, target.recordId, mainPayload);
+      }
+
+      let added = 0;
+      let updated = 0;
+      for (const sm of meta.subMetas) {
+        const targets = subTargetMap.get(sm.tableId) ?? [];
+        const linkType = sm.fields.find((f) => f.id === sm.linkFieldId)?.type ?? FT.DuplexLink;
+        for (const sub of row.subs[sm.tableId] ?? []) {
+          const payload: Record<string, unknown> = {};
+          targets.forEach((f) => {
+            const resolved = subResolved.get(sm.tableId)?.get(f.id);
+            const built = buildFieldValue(
+              f.type,
+              optionIdValue(
+                resolveTempIds(subFieldValue(row, sub, f, resolved).value, tempMap),
+                f,
+                optionsOf(sm.tableId, f),
+              ),
+              f.linkTableId,
+            );
+            if (built !== undefined) payload[f.id] = built;
+          });
+          if (sub.recordId) {
+            await updateRecord(sm.tableId, sub.recordId, payload);
+            updated += 1;
+          } else {
+            payload[sm.linkFieldId] = buildFieldValue(linkType, [target.recordId], tableId);
+            await addRecord(sm.tableId, payload);
+            added += 1;
+          }
+        }
+        for (const item of removedSubs.filter((x) => x.tableId === sm.tableId)) {
+          await deleteRecord(item.tableId, item.recordId);
+        }
+      }
+
+      const parts = [`子表更新 ${updated} 行`];
+      if (added) parts.push(`新增 ${added} 行`);
+      if (removedSubs.length) parts.push(`删除 ${removedSubs.length} 行`);
+      if (tempMap.size) parts.push(`新建关联记录 ${tempMap.size} 条`);
+      onSaved(`已保存修改，${parts.join('、')}`);
+    } catch (e) {
+      Toast.error(`保存失败：${errMsg(e)}`);
+    } finally {
+      setSaving(false);
     }
   };
 
@@ -874,7 +1152,8 @@ export function DocForm({ open, config, fields, onCancel, onSaved }: Props) {
         const targets = subTargetMap.get(sm.tableId) ?? [];
         const tableLabel = sm.tableName || '子表';
         const subs = row.subs[sm.tableId] ?? [];
-        if (!subs.length) tips.push(`${label}缺少「${tableLabel}」记录`);
+        // 新增单据要求每张子表至少 1 行；编辑态允许把子表行全部删除
+        if (!subs.length && !editing) tips.push(`${label}缺少「${tableLabel}」记录`);
         const requiredFields = sm.required
           .map((id) => targets.find((f) => f.id === id))
           .filter((f): f is FieldMetaLite => !!f);
@@ -897,6 +1176,10 @@ export function DocForm({ open, config, fields, onCancel, onSaved }: Props) {
     }
 
     if (!meta) return;
+    if (editing && record) {
+      await saveEdit(record);
+      return;
+    }
     setSaving(true);
     const createdMain: string[] = [];
     const createdSub: Array<{ tableId: string; id: string }> = [];
@@ -906,33 +1189,7 @@ export function DocForm({ open, config, fields, onCancel, onSaved }: Props) {
     const tempMap = new Map<string, string>();
 
     /** 收集仍被子表行引用的草稿（用户新建后又清除的不落库） */
-    const referencedDrafts = new Set<string>();
-    rows.forEach((row) =>
-      Object.values(row.subs).forEach((list) =>
-        list.forEach((sub) => {
-          [sub.values, sub.overrides, sub.preset].forEach((obj) => {
-            Object.values(obj ?? {}).forEach((v) => {
-              (Array.isArray(v) ? v : [v]).forEach((x) => {
-                if (typeof x === 'string' && drafts[x]) referencedDrafts.add(x);
-              });
-            });
-          });
-        }),
-      ),
-    );
-
-    /** 把草稿临时 id 换成真实 id；替换不到的直接丢弃，绝不把 tmp: 写入宿主 */
-    const resolveTempIds = (value: FormValue | undefined): FormValue | undefined => {
-      if (!Array.isArray(value)) return value;
-      const out = value
-        .map((v) => {
-          const id = String(v);
-          if (!id.startsWith(TEMP_PREFIX)) return v;
-          return tempMap.get(id) ?? '';
-        })
-        .filter((v) => v !== '');
-      return out as FormValue;
-    };
+    const referencedDrafts = referencedDraftIds(rows, drafts);
 
     try {
       // 先建草稿关联记录：关系预置（所属客户）随创建一起写入
@@ -974,7 +1231,7 @@ export function DocForm({ open, config, fields, onCancel, onSaved }: Props) {
               const built = buildFieldValue(
                 f.type,
                 optionIdValue(
-                  resolveTempIds(subFieldValue(row, sub, f, resolved).value),
+                  resolveTempIds(subFieldValue(row, sub, f, resolved).value, tempMap),
                   f,
                   optionsOf(sm.tableId, f),
                 ),
@@ -1031,16 +1288,23 @@ export function DocForm({ open, config, fields, onCancel, onSaved }: Props) {
       ),
     );
 
-  const removeSubRow = (rowKey: string, tableId: string, subKey: string) =>
+  const removeSubRow = (rowKey: string, tableId: string, subKey: string) => {
+    const list = rows.find((r) => r.key === rowKey)?.subs[tableId] ?? [];
+    // 新增单据要求每张子表至少保留一条；编辑态允许清空该子表的所有行
+    if (!editing && list.length <= 1) return;
+    const target = list.find((s) => s.key === subKey);
+    // 已存在于数据表的行：记下来，保存时统一删除
+    if (target?.recordId) {
+      setRemovedSubs((prev) => [...prev, { tableId, recordId: target.recordId as string }]);
+    }
     setRows((prev) =>
-      prev.map((r) => {
-        if (r.key !== rowKey) return r;
-        const list = r.subs[tableId] ?? [];
-        // 至少保留一条子表记录
-        if (list.length <= 1) return r;
-        return { ...r, subs: { ...r.subs, [tableId]: list.filter((s) => s.key !== subKey) } };
-      }),
+      prev.map((r) =>
+        r.key === rowKey
+          ? { ...r, subs: { ...r.subs, [tableId]: list.filter((s) => s.key !== subKey) } }
+          : r,
+      ),
     );
+  };
 
   /** 子表：字段做列、记录做行的横向表格，与浏览页保持同一形态 */
   const renderSubTable = (row: MainRowState, sm: DocSubMeta, targets: FieldMetaLite[]) => {
@@ -1056,7 +1320,7 @@ export function DocForm({ open, config, fields, onCancel, onSaved }: Props) {
           </span>
           <Button
             size="small"
-            disabled={saving}
+            disabled={saving || subsLoading}
             onClick={() => addSubRow(row.key, sm.tableId)}
           >
             + 新增行
@@ -1194,7 +1458,7 @@ export function DocForm({ open, config, fields, onCancel, onSaved }: Props) {
                         theme="borderless"
                         type="danger"
                         size="small"
-                        disabled={saving || subs.length <= 1}
+                        disabled={saving || (!editing && subs.length <= 1)}
                         onClick={() => removeSubRow(row.key, sm.tableId, sub.key)}
                       >
                         删除
@@ -1205,7 +1469,7 @@ export function DocForm({ open, config, fields, onCancel, onSaved }: Props) {
               ) : (
                 <tr>
                   <td className="sub-table-empty" colSpan={targets.length + 2}>
-                    每张子表至少需要 1 行记录
+                    {editing ? '暂无子表记录，可点击「+ 新增行」添加' : '每张子表至少需要 1 行记录'}
                   </td>
                 </tr>
               )}
@@ -1226,9 +1490,14 @@ export function DocForm({ open, config, fields, onCancel, onSaved }: Props) {
       <div className="form-panel doc-panel">
         <header className="form-head">
           <div>
-            <h2>{title}新增</h2>
+            <h2>
+              {title}
+              {editing ? '编辑' : '新增'}
+            </h2>
             <span className="cfg-hint">
-              选择合同后自动带出合同与关联信息（只读）；子表按行横向录入，多值字段（如产品线）会按值拆成多行。
+              {editing
+                ? '与新增单据同一套排版：修改主表字段与子表记录，保存后立即写回数据表。'
+                : '选择合同后自动带出合同与关联信息（只读）；子表按行横向录入，多值字段（如产品线）会按值拆成多行。'}
             </span>
           </div>
           <Button theme="borderless" onClick={onCancel}>
@@ -1239,7 +1508,7 @@ export function DocForm({ open, config, fields, onCancel, onSaved }: Props) {
         <div className="form-body">
           {!ready ? (
             <div className="cfg-empty">
-              单据新增尚未配置完成：请在配置面板「主子表单据」中选择合同关联字段，并至少配置一张子表及其关联字段后保存。
+              单据功能尚未配置完成：请在配置面板「主子表单据」中选择合同关联字段，并至少配置一张子表及其关联字段后保存。
             </div>
           ) : metaLoading ? (
             <div className="doc-loading">
@@ -1325,7 +1594,9 @@ export function DocForm({ open, config, fields, onCancel, onSaved }: Props) {
                       const auto = row.auto[field.id] !== undefined;
                       // 配置中关闭「可编辑」的字段：与「自动带出」一样按只读渲染，不给录入控件
                       const readonly = cfg?.readonly === true;
-                      const locked = auto || readonly;
+                      // 「仅带出」字段在编辑态同样只展示历史值，不允许改动
+                      const onlyFill = !groupFieldIds.has(field.id);
+                      const locked = auto || readonly || (editing && onlyFill);
                       const isMissing = !!missing[`${row.key}:${field.id}`];
                       const required = config.fields.some(
                         (c) => c.fieldId === field.id && c.required,
@@ -1335,17 +1606,24 @@ export function DocForm({ open, config, fields, onCancel, onSaved }: Props) {
                           <label className="form-label">
                             {fieldLabel(field, cfg)}
                             {required ? <i className="field-required">*</i> : null}
-                            {groupFieldIds.has(field.id) ? null : (
+                            {onlyFill ? (
                               <Tag size="small" color="blue">
                                 仅带出
                               </Tag>
-                            )}
+                            ) : null}
                           </label>
                           {locked ? (
                             <div className="form-readonly">
                               {auto
                                 ? autoText(row.auto[field.id], field, optionsOf(config.tableId, field)) || '—'
-                                : '—'}
+                                : onlyFill
+                                  ? displayText(
+                                      row.values[field.id],
+                                      field,
+                                      optionsOf(config.tableId, field),
+                                      userOptionsOf(config.tableId, field),
+                                    ) || '—'
+                                  : '—'}
                               <Tag size="small" color={auto ? 'green' : 'grey'}>
                                 {auto ? '自动带出' : '只读'}
                               </Tag>
@@ -1368,26 +1646,36 @@ export function DocForm({ open, config, fields, onCancel, onSaved }: Props) {
                     })}
                   </div>
 
+                  {subsLoading ? (
+                    <div className="doc-loading">
+                      <Spin size="small" /> 正在读取子表记录…
+                    </div>
+                  ) : null}
+
                   {meta.subMetas.map((sm) =>
                     renderSubTable(row, sm, subTargetMap.get(sm.tableId) ?? []),
                   )}
                 </section>
               ))}
 
-              <Button
-                theme="outline"
-                disabled={saving || !meta.contractTableId}
-                onClick={() => setRows((prev) => [...prev, newMainRow()])}
-              >
-                + 新增一条主表记录
-              </Button>
+              {editing ? null : (
+                <Button
+                  theme="outline"
+                  disabled={saving || !meta.contractTableId}
+                  onClick={() => setRows((prev) => [...prev, newMainRow()])}
+                >
+                  + 新增一条主表记录
+                </Button>
+              )}
             </>
           )}
         </div>
 
         <footer className="form-foot">
           <span className="cfg-hint" style={{ marginRight: 'auto' }}>
-            保存时先落库新建的关联记录，再写主表、最后写子表；任一步失败会回滚本次全部新增。
+            {editing
+              ? '保存时更新主表字段与子表行：已有行直接更新、新行创建、删除的行会被移除。'
+              : '保存时先落库新建的关联记录，再写主表、最后写子表；任一步失败会回滚本次全部新增。'}
           </span>
           <Button onClick={onCancel} disabled={saving}>
             取消
@@ -1396,10 +1684,10 @@ export function DocForm({ open, config, fields, onCancel, onSaved }: Props) {
             theme="solid"
             type="primary"
             loading={saving}
-            disabled={!ready || metaLoading || !!metaError || !rows.length}
+            disabled={!ready || metaLoading || subsLoading || !!metaError || !rows.length}
             onClick={handleSubmit}
           >
-            提交新增
+            {editing ? '保存修改' : '提交新增'}
           </Button>
         </footer>
 
