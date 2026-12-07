@@ -45,6 +45,7 @@ export const EDITABLE_TYPES = pick([
   'Rating',
   'SingleLink',
   'DuplexLink',
+  'Attachment',
 ]);
 
 /** 文本类，可用于关键词搜索 */
@@ -276,6 +277,81 @@ export async function listSelectOptions(
     console.warn('[baseService] getFieldMetaById 读取失败:', e);
     return [];
   }
+}
+
+/** 附件上传结果：token 用于写回单元格，url 用于本地即时预览 */
+export interface UploadedAttachment {
+  name: string;
+  size: number;
+  type: string;
+  token: string;
+  timeStamp: number;
+  url?: string;
+}
+
+/** 上传文件到当前多维表格，返回附件单元格可写入的值 */
+export async function uploadAttachments(files: File[]): Promise<UploadedAttachment[]> {
+  if (!files.length) return [];
+  const base = getBase() as any;
+  if (!base) throw new Error('当前环境不支持附件上传');
+  let tokens: string[] = [];
+  if (typeof base.batchUploadFile === 'function') {
+    tokens = await withTimeout(
+      Promise.resolve(base.batchUploadFile(files)),
+      60000,
+      'batchUploadFile',
+    );
+  } else if (typeof base.uploadFile === 'function') {
+    for (const file of files) {
+      const token = await withTimeout(Promise.resolve(base.uploadFile(file)), 60000, 'uploadFile');
+      tokens.push(String(token ?? ''));
+    }
+  } else {
+    throw new Error('当前环境不支持附件上传');
+  }
+  const now = Date.now();
+  return files
+    .map((file, i) => ({
+      name: file.name,
+      size: file.size,
+      type: file.type,
+      token: String(tokens[i] ?? ''),
+      timeStamp: now,
+      // 新上传文件先用本地地址预览，无需再向宿主换取
+      url:
+        typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function'
+          ? URL.createObjectURL(file)
+          : undefined,
+    }))
+    .filter((a) => !!a.token);
+}
+
+/** 获取已保存附件的预览地址（高级权限时带上所在单元格信息） */
+export async function getAttachmentUrl(
+  token: string,
+  fieldId?: string,
+  recordId?: string,
+): Promise<string> {
+  const base = getBase() as any;
+  if (!base) throw new Error('当前环境不支持附件预览');
+  if (typeof base.getAttachmentUrl === 'function') {
+    const url = await withTimeout(
+      Promise.resolve(base.getAttachmentUrl(token, fieldId, recordId)),
+      METADATA_TIMEOUT,
+      'getAttachmentUrl',
+    );
+    if (url) return String(url);
+  }
+  if (fieldId && recordId && typeof base.getCellAttachmentUrls === 'function') {
+    const urls = await withTimeout(
+      Promise.resolve(base.getCellAttachmentUrls([token], fieldId, recordId)),
+      METADATA_TIMEOUT,
+      'getCellAttachmentUrls',
+    );
+    const url = Array.isArray(urls) ? urls[0] : '';
+    if (url) return String(url);
+  }
+  throw new Error('未获取到附件地址');
 }
 
 /* ---------------------------------------------------------------- 宿主对象缓存

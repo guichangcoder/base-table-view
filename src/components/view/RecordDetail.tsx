@@ -94,6 +94,8 @@ function SubTableBlock({
   const [error, setError] = useState('');
   // 数组按内容做依赖，避免每次渲染都重新请求
   const childKey = childIds ? `ids:${childIds.join(',')}` : 'none';
+  /** 字段顺序/显隐配置变化时重新读取列 */
+  const colCfgKey = `${(sub.fieldOrder ?? []).join(',')}|${(sub.hiddenFieldIds ?? []).join(',')}`;
 
   useEffect(() => {
     let alive = true;
@@ -108,9 +110,22 @@ function SubTableBlock({
       if (!linkField || !isLinkType(linkField.type)) {
         throw new Error('子表关联字段已不存在或类型已变更，请在配置页重新选择子表');
       }
+      const hidden = new Set(sub.hiddenFieldIds ?? []);
       const usable = meta.fields.filter(
-        (f) => !f.unsupported && !f.isButton && f.id !== sub.linkFieldId,
+        (f) => !f.unsupported && !f.isButton && f.id !== sub.linkFieldId && !hidden.has(f.id),
       );
+      // 按配置的字段顺序展示，未列出的字段保持原有顺序追加在后
+      if (sub.fieldOrder?.length) {
+        const rank = new Map(sub.fieldOrder.map((id, i) => [id, i]));
+        usable.sort((a, b) => {
+          const ra = rank.get(a.id);
+          const rb = rank.get(b.id);
+          if (ra === undefined && rb === undefined) return 0;
+          if (ra === undefined) return 1;
+          if (rb === undefined) return -1;
+          return ra - rb;
+        });
+      }
       if (alive) setCols(usable);
 
       let records: RecordRow[];
@@ -171,7 +186,7 @@ function SubTableBlock({
     };
     // childKey 已覆盖 childIds 的内容变化
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sub.tableId, sub.linkFieldId, recordId, childKey]);
+  }, [sub.tableId, sub.linkFieldId, recordId, childKey, colCfgKey]);
 
   return (
     <section className="doc-sub">

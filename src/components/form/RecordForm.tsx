@@ -166,8 +166,11 @@ export function RecordForm({ open, mode, config, fields, record, saving, onCance
             changed = true;
           }
         } else if (f.type === FT.MultiSelect && Array.isArray(v)) {
-          const mapped = v.map((x) => (has(x) ? x : idOf(x) ?? x));
-          if (mapped.some((x, i) => x !== v[i])) {
+          // 附件等其它数组值不参与选项 id 归一
+          const arr = v.filter((x): x is string => typeof x === 'string');
+          if (arr.length !== v.length) return;
+          const mapped = arr.map((x) => (has(x) ? x : idOf(x) ?? x));
+          if (mapped.some((x, i) => x !== arr[i])) {
             next[f.id] = mapped;
             changed = true;
           }
@@ -302,6 +305,7 @@ export function RecordForm({ open, mode, config, fields, record, saving, onCance
         userOptions={users[field.id]}
         linkTableId={linkTableIdOf(field)}
         linkSearchFieldIds={linkSearchFieldIdsOf(field)}
+        recordId={mode === 'edit' ? record?.recordId : undefined}
         label={fieldLabel(field, cfg)}
         fallbackText={formatCellValue(record ? displayCell(record, field.id) : undefined, field)}
       />

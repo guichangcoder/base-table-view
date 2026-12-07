@@ -1425,6 +1425,61 @@ p.cfg-hint {
   border-radius: 6px;
 }
 
+/* --- 附件字段上传 --- */
+
+.form-attach {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  align-items: flex-start;
+}
+
+.form-attach-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+/* 附件标签可点击预览 */
+.form-attach-tag {
+  cursor: pointer;
+}
+
+.form-attach-remove {
+  margin-left: 6px;
+  font-size: 12px;
+  color: var(--c-text-3);
+  cursor: pointer;
+}
+
+.form-attach-remove:hover {
+  color: var(--c-danger, #d83931);
+}
+
+.attach-preview-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  align-items: flex-start;
+  min-height: 120px;
+}
+
+.attach-preview-img {
+  display: block;
+  max-width: 100%;
+  max-height: 70vh;
+  margin: 0 auto;
+  object-fit: contain;
+}
+
+.attach-preview-frame {
+  width: 100%;
+  height: 70vh;
+  border: none;
+  background: #fff;
+}
+
+
 .form-foot {
   display: flex;
   flex-shrink: 0;
@@ -1598,6 +1653,29 @@ p.cfg-hint {
 
 .doc-cfg-input {
   width: 260px;
+}
+
+/* 子表字段顺序与显隐配置行 */
+.sub-field-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 0;
+  border-bottom: 1px dashed var(--c-border-weak);
+}
+
+.sub-field-row:last-child {
+  border-bottom: none;
+}
+
+.sub-field-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  font-size: 12px;
+  color: var(--c-text-2);
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .doc-map {

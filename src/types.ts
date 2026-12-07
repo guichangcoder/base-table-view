@@ -138,6 +138,32 @@ export interface DocSubConfig {
   mapping?: DocMapping;
   /** 子表关联字段的搜索字段：字段 id → 目标表搜索字段 id（如客户编号） */
   linkSearchFields?: Record<string, string[]>;
+  /** 子表字段展示顺序（字段 id 列表，未列出的字段按默认顺序追加） */
+  fieldOrder?: string[];
+  /** 子表隐藏字段 id（表单与浏览详情都不展示） */
+  hiddenFieldIds?: string[];
+}
+
+/**
+ * 人员字段候选来源规则：
+ * 选项取自「其他数据表的某个人员字段」，可按关联字段条件筛选
+ * （如只取当前客户下的负责人）。
+ */
+export interface UserFieldRule {
+  /** 规则所在表：主表即 config.tableId，子表为子表 id */
+  tableId: string;
+  /** 本表人员字段 id */
+  fieldId: string;
+  /** 选项来源表 id */
+  sourceTableId: string;
+  /** 来源表上的人员字段 id */
+  sourceFieldId: string;
+  /** 条件：来源表上的关联字段 id（为空表示不筛选） */
+  filterFieldId?: string;
+  /** 条件值来源字段 id：本表（子表行 / 主表行）上的关联字段 */
+  filterValueFieldId?: string;
+  /** 条件值取值位置：row=当前行，main=主表行（子表规则取主表值） */
+  valueScope?: 'row' | 'main';
 }
 
 /** 级联关联字段的新建策略：草稿模式，提交单据时统一落库 */
@@ -185,6 +211,8 @@ export interface DocConfig {
   subs: DocSubConfig[];
   /** 级联关联规则（子表关联字段按本行依赖字段过滤候选、支持内联新建） */
   linkRules?: LinkRule[];
+  /** 人员字段候选来源规则（主表 / 子表） */
+  userRules?: UserFieldRule[];
 }
 
 /** 持久化根对象（customConfig） */

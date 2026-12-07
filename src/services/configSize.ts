@@ -15,6 +15,7 @@ import {
   type FieldConfig,
   type GroupConfig,
   type LinkDisplayConfig,
+  type UserFieldRule,
 } from '../types';
 
 /**
@@ -162,6 +163,11 @@ function compactSub(s: DocSubConfig): DocSubConfig | undefined {
     .filter(([fieldId, ids]) => !!fieldId && Array.isArray(ids) && ids.length > 0)
     .map(([fieldId, ids]) => [fieldId, ids.filter(Boolean)] as const);
   if (search.length) out.linkSearchFields = Object.fromEntries(search);
+  // 字段顺序与显隐是管理员的显式配置，必须原样落盘
+  const fieldOrder = Array.from(new Set((s.fieldOrder ?? []).filter(Boolean)));
+  if (fieldOrder.length) out.fieldOrder = fieldOrder;
+  const hidden = Array.from(new Set((s.hiddenFieldIds ?? []).filter(Boolean)));
+  if (hidden.length) out.hiddenFieldIds = hidden;
   return out;
 }
 
@@ -182,11 +188,28 @@ function compactLinkRule(r: LinkRule): LinkRule | undefined {
   return out;
 }
 
+/** 人员字段来源规则瘦身：至少要有来源表，未选来源人员字段时也保留，便于下次继续配置 */
+function compactUserRule(r: UserFieldRule): UserFieldRule | undefined {
+  if (!r || !r.tableId || !r.fieldId || !r.sourceTableId) return undefined;
+  const out: UserFieldRule = {
+    tableId: r.tableId,
+    fieldId: r.fieldId,
+    sourceTableId: r.sourceTableId,
+    sourceFieldId: r.sourceFieldId || '',
+  };
+  if (r.filterFieldId) out.filterFieldId = r.filterFieldId;
+  if (r.filterFieldId && r.filterValueFieldId) {
+    out.filterValueFieldId = r.filterValueFieldId;
+    if (r.valueScope === 'main') out.valueScope = 'main';
+  }
+  return out;
+}
+
 /** 单据配置瘦身：未启用且没做过任何选择时整个丢弃 */
 function compactDoc(d?: DocConfig): DocConfig | undefined {
   if (!d) return undefined;
   const subs = (d.subs ?? []).map(compactSub).filter((s): s is DocSubConfig => !!s);
-  const hasBody = !!(d.contractFieldId || subs.length);
+  const hasBody = !!(d.contractFieldId || subs.length || (d.userRules ?? []).length);
   if (!d.enabled && !hasBody) return undefined;
   const out: DocConfig = { enabled: !!d.enabled, subs };
   if (d.name && d.name.trim()) out.name = d.name.trim();
@@ -198,6 +221,11 @@ function compactDoc(d?: DocConfig): DocConfig | undefined {
     .map(compactLinkRule)
     .filter((r): r is LinkRule => !!r && subs.some((s) => s.tableId === r.tableId));
   if (rules.length) out.linkRules = rules;
+  // 主表与子表的人员字段来源规则都要落盘，下一轮配置才能回显并继续调整
+  const userRules = (d.userRules ?? [])
+    .map(compactUserRule)
+    .filter((r): r is UserFieldRule => !!r);
+  if (userRules.length) out.userRules = userRules;
   return out;
 }
 
@@ -316,7 +344,37 @@ function hydrateSub(raw: unknown): DocSubConfig | undefined {
     required: Array.isArray(s.required) ? s.required.map(String).filter(Boolean) : [],
     mapping: hydrateMapping(s.mapping, 'main'),
     ...(Object.keys(search).length ? { linkSearchFields: search } : {}),
+    ...(Array.isArray(s.fieldOrder) && s.fieldOrder.length
+      ? { fieldOrder: s.fieldOrder.map(String).filter(Boolean) }
+      : {}),
+    ...(Array.isArray(s.hiddenFieldIds) && s.hiddenFieldIds.length
+      ? { hiddenFieldIds: s.hiddenFieldIds.map(String).filter(Boolean) }
+      : {}),
   };
+}
+
+/** 读取人员字段来源规则；来源表缺失时丢弃，其余未完成的选择保留以便继续配置 */
+function hydrateUserRule(raw: unknown): UserFieldRule | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const r = raw as Partial<UserFieldRule>;
+  const tableId = typeof r.tableId === 'string' ? r.tableId : '';
+  const fieldId = typeof r.fieldId === 'string' ? r.fieldId : '';
+  const sourceTableId = typeof r.sourceTableId === 'string' ? r.sourceTableId : '';
+  if (!tableId || !fieldId || !sourceTableId) return undefined;
+  const out: UserFieldRule = {
+    tableId,
+    fieldId,
+    sourceTableId,
+    sourceFieldId: typeof r.sourceFieldId === 'string' ? r.sourceFieldId : '',
+  };
+  const filterFieldId = typeof r.filterFieldId === 'string' ? r.filterFieldId : '';
+  const filterValueFieldId = typeof r.filterValueFieldId === 'string' ? r.filterValueFieldId : '';
+  if (filterFieldId) out.filterFieldId = filterFieldId;
+  if (filterFieldId && filterValueFieldId) {
+    out.filterValueFieldId = filterValueFieldId;
+    if (r.valueScope === 'main') out.valueScope = 'main';
+  }
+  return out;
 }
 
 function hydrateLinkRule(raw: unknown): LinkRule | undefined {
@@ -374,6 +432,13 @@ function hydrateDoc(raw: unknown): DocConfig | undefined {
           linkRules: d.linkRules
             .map(hydrateLinkRule)
             .filter((r): r is LinkRule => !!r && subs.some((s) => s.tableId === r.tableId)),
+        }
+      : {}),
+    ...(Array.isArray(d.userRules) && d.userRules.length
+      ? {
+          userRules: d.userRules
+            .map(hydrateUserRule)
+            .filter((r): r is UserFieldRule => !!r),
         }
       : {}),
   };

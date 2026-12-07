@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import { Button, Input, Select, Spin, Switch, Tag } from '@douyinfe/semi-ui';
+import { FieldType } from '@lark-base-open/js-sdk';
 import type {
   DocMapping,
   DocSource,
@@ -8,9 +9,12 @@ import type {
   LinkRule,
   PluginData,
   TableMetaLite,
+  UserFieldRule,
 } from '../../types';
 import { emptyDocConfig, updateDoc } from '../../utils/configOps';
 import { isEditableType, isLinkType, isReadonlyType, isSearchableType, listFields } from '../../services/baseService';
+
+const FT = FieldType as any;
 
 interface Props {
   config: PluginData;
@@ -99,6 +103,8 @@ export function DocSection({ config, fields, tables, onChange }: Props) {
   const [subFieldMap, setSubFieldMap] = useState<Record<string, FieldMetaLite[]>>({});
   /** 子表关联字段指向的数据表字段（用于级联匹配字段、新建字段候选） */
   const [linkTableFields, setLinkTableFields] = useState<Record<string, FieldMetaLite[]>>({});
+  /** 人员字段来源表字段：tableId → 字段元信息 */
+  const [userSourceFieldMap, setUserSourceFieldMap] = useState<Record<string, FieldMetaLite[]>>({});
   const [loading, setLoading] = useState(false);
 
   const fieldMap = useMemo(() => new Map(fields.map((f) => [f.id, f])), [fields]);
@@ -186,7 +192,22 @@ export function DocSection({ config, fields, tables, onChange }: Props) {
   const updateSub = (index: number, patch: Partial<DocSubConfig>) =>
     patchSubs(subs.map((s, i) => (i === index ? { ...s, ...patch } : s)));
   const addSub = () => patchSubs([...subs, { tableId: '', linkFieldId: '' }]);
-  const removeSub = (index: number) => patchSubs(subs.filter((_, i) => i !== index));
+  const removeSub = (index: number) => {
+    const tableId = subs[index]?.tableId;
+    const next = updateDoc(config, { subs: subs.filter((_, i) => i !== index) });
+    if (!tableId) {
+      onChange(next);
+      return;
+    }
+    // 子表被移除后，属于该表的级联规则与人员来源规则一并清理，避免残留配置继续落盘
+    const docNext = next.doc;
+    onChange(
+      updateDoc(next, {
+        linkRules: (docNext?.linkRules ?? []).filter((r) => r.tableId !== tableId),
+        userRules: (docNext?.userRules ?? []).filter((r) => r.tableId !== tableId),
+      }),
+    );
+  };
 
   // 子表关联字段指向的表：读取字段用于「级联关联」配置
   const subLinkTableKey = useMemo(() => {
@@ -220,6 +241,37 @@ export function DocSection({ config, fields, tables, onChange }: Props) {
     };
   }, [subLinkTableKey]);
 
+  /** 人员字段候选来源规则 */
+  const userRules = doc.userRules ?? [];
+  const userSourceKey = useMemo(
+    () =>
+      Array.from(new Set(userRules.map((r) => r.sourceTableId).filter(Boolean)))
+        .sort()
+        .join('|'),
+    [userRules],
+  );
+
+  useEffect(() => {
+    const ids = userSourceKey.split('|').filter(Boolean);
+    if (!ids.length) {
+      setUserSourceFieldMap({});
+      return;
+    }
+    let alive = true;
+    Promise.all(
+      ids.map((id) =>
+        listFields(id)
+          .then((list) => [id, list.filter((f) => !f.unsupported)] as const)
+          .catch(() => [id, [] as FieldMetaLite[]] as const),
+      ),
+    ).then((entries) => {
+      if (alive) setUserSourceFieldMap(Object.fromEntries(entries));
+    });
+    return () => {
+      alive = false;
+    };
+  }, [userSourceKey]);
+
   /** 更新/删除某张子表某个关联字段的级联规则；patch 为 null 表示删除 */
   const updateRule = (
     tableId: string,
@@ -240,6 +292,186 @@ export function DocSection({ config, fields, tables, onChange }: Props) {
           { ...(existing ?? { tableId, fieldId, dependsOn: '', filterFieldId: '' }), ...patch },
         ],
       }),
+    );
+  };
+
+  /** 更新/删除某个人字段的候选来源规则；patch 为 null 表示恢复默认候选 */
+  const updateUserRule = (
+    tableId: string,
+    fieldId: string,
+    patch: Partial<UserFieldRule> | null,
+  ) => {
+    const rest = userRules.filter((r) => !(r.tableId === tableId && r.fieldId === fieldId));
+    if (patch === null) {
+      onChange(updateDoc(config, { userRules: rest }));
+      return;
+    }
+    const existing = userRules.find((r) => r.tableId === tableId && r.fieldId === fieldId);
+    onChange(
+      updateDoc(config, {
+        userRules: [
+          ...rest,
+          {
+            ...(existing ?? { tableId, fieldId, sourceTableId: '', sourceFieldId: '' }),
+            ...patch,
+          },
+        ],
+      }),
+    );
+  };
+
+  /** 子表字段排序：按已保存的顺序排列，未列出的追加在后 */
+  const orderedSubTargets = (sub: DocSubConfig, list: FieldMetaLite[]): FieldMetaLite[] => {
+    const rank = new Map((sub.fieldOrder ?? []).map((id, i) => [id, i]));
+    return [...list].sort((a, b) => {
+      const ra = rank.get(a.id);
+      const rb = rank.get(b.id);
+      if (ra === undefined && rb === undefined) return 0;
+      if (ra === undefined) return 1;
+      if (rb === undefined) return -1;
+      return ra - rb;
+    });
+  };
+
+  const moveSubField = (
+    index: number,
+    sub: DocSubConfig,
+    list: FieldMetaLite[],
+    from: number,
+    dir: -1 | 1,
+  ) => {
+    const to = from + dir;
+    if (to < 0 || to >= list.length) return;
+    const ids = list.map((f) => f.id);
+    [ids[from], ids[to]] = [ids[to], ids[from]];
+    updateSub(index, { fieldOrder: ids });
+  };
+
+  const toggleSubField = (index: number, sub: DocSubConfig, fieldId: string, visible: boolean) => {
+    const hidden = new Set(sub.hiddenFieldIds ?? []);
+    if (visible) hidden.delete(fieldId);
+    else hidden.add(fieldId);
+    // 隐藏的字段不再参与必填校验，同步移出必填配置
+    const required = visible
+      ? sub.required ?? []
+      : (sub.required ?? []).filter((id) => id !== fieldId);
+    updateSub(index, { hiddenFieldIds: Array.from(hidden), required });
+  };
+
+  /**
+   * 人员字段候选来源配置行：
+   * 来源表 + 来源人员字段 +（可选）来源表关联字段 与 本表关联字段 组成的筛选条件。
+   */
+  const renderUserRuleRow = (
+    tableId: string,
+    field: FieldMetaLite,
+    localFields: FieldMetaLite[],
+  ) => {
+    const rule = userRules.find((r) => r.tableId === tableId && r.fieldId === field.id);
+    const sourceFields = rule?.sourceTableId ? userSourceFieldMap[rule.sourceTableId] ?? [] : [];
+    const sourceUserFields = sourceFields.filter((f) => f.type === FT.User);
+    const conditionFields = sourceFields.filter((f) => isLinkType(f.type));
+    const valueFields = localFields.filter((f) => isLinkType(f.type) && f.id !== field.id);
+    return (
+      <div className="link-rule" key={`${tableId}:${field.id}`}>
+        <div className="link-rule-head">
+          <strong>{field.name}</strong>
+          <span className="cfg-hint">人员选项来源（可引用其他数据表中的人员字段）</span>
+          {rule?.sourceTableId ? (
+            <Button
+              theme="borderless"
+              size="small"
+              onClick={() => updateUserRule(tableId, field.id, null)}
+            >
+              恢复默认候选
+            </Button>
+          ) : null}
+        </div>
+        <div className="doc-cfg-row">
+          <span className="doc-cfg-label">来源表</span>
+          <Select
+            size="small"
+            filter
+            className="doc-cfg-input"
+            value={rule?.sourceTableId ?? ''}
+            placeholder="默认：当前表该列已有人员 + 当前用户"
+            optionList={allTables.map((t) => ({ label: t.name, value: t.id }))}
+            onChange={(v) => {
+              const sourceTableId = String(v ?? '');
+              if (!sourceTableId) {
+                updateUserRule(tableId, field.id, null);
+                return;
+              }
+              updateUserRule(tableId, field.id, {
+                sourceTableId,
+                sourceFieldId: '',
+                filterFieldId: '',
+                filterValueFieldId: '',
+                valueScope: 'row',
+              });
+            }}
+          />
+        </div>
+        {rule?.sourceTableId ? (
+          <>
+            <div className="doc-cfg-row">
+              <span className="doc-cfg-label">来源人员字段</span>
+              <Select
+                size="small"
+                filter
+                className="doc-cfg-input"
+                value={rule.sourceFieldId || ''}
+                placeholder={
+                  sourceUserFields.length ? '选择来源表上的人员字段' : '来源表没有人员字段'
+                }
+                optionList={sourceUserFields.map((f) => ({ label: f.name, value: f.id }))}
+                onChange={(v) =>
+                  updateUserRule(tableId, field.id, { sourceFieldId: String(v ?? '') })
+                }
+              />
+            </div>
+            <div className="doc-cfg-row">
+              <span className="doc-cfg-label">筛选字段</span>
+              <Select
+                size="small"
+                filter
+                showClear
+                className="doc-cfg-input"
+                value={rule.filterFieldId ?? ''}
+                placeholder="不筛选（可选）"
+                optionList={conditionFields.map((f) => ({ label: f.name, value: f.id }))}
+                onChange={(v) =>
+                  updateUserRule(tableId, field.id, {
+                    filterFieldId: String(v ?? ''),
+                    filterValueFieldId: '',
+                  })
+                }
+              />
+              <span className="cfg-hint">来源表上用于匹配的关联字段</span>
+            </div>
+            {rule.filterFieldId ? (
+              <div className="doc-cfg-row">
+                <span className="doc-cfg-label">条件值字段</span>
+                <Select
+                  size="small"
+                  filter
+                  className="doc-cfg-input"
+                  value={rule.filterValueFieldId ?? ''}
+                  placeholder="本表上提供条件值的关联字段"
+                  optionList={valueFields.map((f) => ({ label: f.name, value: f.id }))}
+                  onChange={(v) =>
+                    updateUserRule(tableId, field.id, {
+                      filterValueFieldId: String(v ?? ''),
+                      valueScope: 'row',
+                    })
+                  }
+                />
+                <span className="cfg-hint">按该字段当前值筛选来源记录</span>
+              </div>
+            ) : null}
+          </>
+        ) : null}
+      </div>
     );
   };
 
@@ -396,6 +628,20 @@ export function DocSection({ config, fields, tables, onChange }: Props) {
             )}
           </div>
 
+          {fields.filter((f) => f.type === FT.User).length ? (
+            <div className="doc-map">
+              <div className="doc-map-head">
+                <h3>主表人员字段选项来源</h3>
+                <span className="cfg-hint">
+                  默认候选为当前表该列已有人员 + 当前用户；可改为引用其他数据表的人员字段，并按关联字段筛选（如只取当前客户下的负责人）
+                </span>
+              </div>
+              {fields
+                .filter((f) => f.type === FT.User)
+                .map((f) => renderUserRuleRow(config.tableId as string, f, fields))}
+            </div>
+          ) : null}
+
           <div className="doc-sub-cfg-list">
             <div className="doc-map-head">
               <h3>子表（可多张）</h3>
@@ -462,9 +708,20 @@ export function DocSection({ config, fields, tables, onChange }: Props) {
                       value={sub.tableId || ''}
                       placeholder="选择子表数据表（名称按数据表名称显示）"
                       optionList={tableOpts}
-                      onChange={(v) =>
-                        updateSub(idx, { tableId: String(v ?? ''), linkFieldId: '' })
-                      }
+                      onChange={(v) => {
+                        const tableId = String(v ?? '');
+                        if (tableId === sub.tableId) return;
+                        // 换表后旧的字段级配置全部失效，一并清空，避免残留配置干扰下一轮编辑
+                        updateSub(idx, {
+                          tableId,
+                          linkFieldId: '',
+                          required: [],
+                          mapping: undefined,
+                          linkSearchFields: undefined,
+                          fieldOrder: undefined,
+                          hiddenFieldIds: undefined,
+                        });
+                      }}
                     />
                   </div>
 
@@ -499,6 +756,52 @@ export function DocSection({ config, fields, tables, onChange }: Props) {
                       }
                     />
                   </div>
+
+                  {subFields.length ? (
+                    <div className="doc-cfg-row doc-cfg-block">
+                      <span className="doc-cfg-label">字段顺序与显示</span>
+                      <div className="doc-cfg-input">
+                        {orderedSubTargets(
+                          sub,
+                          subFields.filter(
+                            (f) => !f.unsupported && !f.isButton && f.id !== sub.linkFieldId,
+                          ),
+                        ).map((f, fi, arr) => {
+                          const hidden = (sub.hiddenFieldIds ?? []).includes(f.id);
+                          return (
+                            <div className="sub-field-row" key={f.id}>
+                              <span className="sub-field-name">
+                                {f.name}
+                                {f.type === FT.Attachment ? '（附件，可上传）' : ''}
+                              </span>
+                              <Button
+                                size="small"
+                                theme="borderless"
+                                disabled={fi === 0}
+                                onClick={() => moveSubField(idx, sub, arr, fi, -1)}
+                              >
+                                ↑
+                              </Button>
+                              <Button
+                                size="small"
+                                theme="borderless"
+                                disabled={fi === arr.length - 1}
+                                onClick={() => moveSubField(idx, sub, arr, fi, 1)}
+                              >
+                                ↓
+                              </Button>
+                              <Switch
+                                size="small"
+                                checked={!hidden}
+                                onChange={(v) => toggleSubField(idx, sub, f.id, !!v)}
+                              />
+                              <span className="cfg-hint">{hidden ? '隐藏' : '显示'}</span>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  ) : null}
 
                   {excludedFields.length ? (
                     <div className="doc-cfg-row">
@@ -735,6 +1038,21 @@ export function DocSection({ config, fields, tables, onChange }: Props) {
                       )
                     )}
                   </div>
+
+                  {sub.tableId &&
+                  subFields.some((f) => f.type === FT.User && f.id !== sub.linkFieldId) ? (
+                    <div className="doc-map">
+                      <div className="doc-map-head">
+                        <h3>人员字段选项来源</h3>
+                        <span className="cfg-hint">
+                          可引用其他数据表的人员字段作为候选项，并按本行关联字段筛选（如只取当前客户下的负责人）
+                        </span>
+                      </div>
+                      {subFields
+                        .filter((f) => f.type === FT.User && f.id !== sub.linkFieldId)
+                        .map((f) => renderUserRuleRow(sub.tableId, f, targets))}
+                    </div>
+                  ) : null}
                 </div>
               );
             })}

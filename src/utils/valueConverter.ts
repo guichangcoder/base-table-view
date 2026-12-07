@@ -187,8 +187,27 @@ export function displayCell(
   return false;
 }
 
+/** 附件表单值：token 用于写回，其余用于展示/预览 */
+export interface AttachmentValue {
+  name: string;
+  size?: number;
+  type?: string;
+  token: string;
+  timeStamp?: number;
+  /** 本地预览地址（新上传文件使用 blob: 地址，避免再次向宿主换取） */
+  url?: string;
+  /** 高级权限下附件预览接口依赖的信息 */
+  permission?: { tableId?: string; recordId?: string; fieldId?: string };
+}
+
 /** 表单可编辑值（受控输入用） */
-export type FormValue = string | number | boolean | string[] | null;
+export type FormValue =
+  | string
+  | number
+  | boolean
+  | string[]
+  | AttachmentValue[]
+  | null;
 
 /** 单元格值 → 表单值 */
 export function toFormValue(value: unknown, field: FieldMetaLite): FormValue {
@@ -232,6 +251,19 @@ export function toFormValue(value: unknown, field: FieldMetaLite): FormValue {
     case FT.SingleLink:
     case FT.DuplexLink:
       return linkIds(value);
+    case FT.Attachment: {
+      const arr = Array.isArray(value) ? value : [value];
+      return arr
+        .filter((a) => isObject(a) && !!a.token)
+        .map((a: any) => ({
+          name: String(a.name ?? ''),
+          size: typeof a.size === 'number' ? a.size : undefined,
+          type: typeof a.type === 'string' ? a.type : undefined,
+          token: String(a.token),
+          timeStamp: typeof a.timeStamp === 'number' ? a.timeStamp : undefined,
+          permission: a.permission,
+        }));
+    }
     default:
       return formatCellValue(value, field);
   }
@@ -287,6 +319,18 @@ export function buildFieldValue(
       const out: Record<string, unknown> = { recordIds: ids };
       if (linkTableId) out.tableId = linkTableId;
       return out;
+    }
+    case FT.Attachment: {
+      const arr = Array.isArray(raw) ? raw : [];
+      return arr
+        .filter((x): x is AttachmentValue => !!x && typeof x === 'object' && !!(x as any).token)
+        .map((x) => ({
+          name: x.name,
+          size: x.size ?? 0,
+          type: x.type ?? '',
+          token: x.token,
+          timeStamp: x.timeStamp ?? Date.now(),
+        }));
     }
     default:
       return undefined;

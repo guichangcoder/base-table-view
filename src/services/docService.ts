@@ -38,6 +38,9 @@ export interface DocSubMeta {
   required: string[];
   /** 子表关联字段的搜索字段：字段 id → 搜索字段 id */
   linkSearchFields?: Record<string, string[]>;
+  /** 字段展示顺序与隐藏字段（配置面板可调） */
+  fieldOrder?: string[];
+  hiddenFieldIds?: string[];
 }
 
 export interface DocMeta {
@@ -113,6 +116,8 @@ export async function loadDocMeta(
       mapping: sub.mapping,
       required: sub.required ?? [],
       linkSearchFields: sub.linkSearchFields,
+      fieldOrder: sub.fieldOrder,
+      hiddenFieldIds: sub.hiddenFieldIds,
     });
   }
   if (!subMetas.length) warnings.push('未配置可用的子表，新增页无法生成子表记录');
@@ -344,12 +349,26 @@ export function splitCellValues(raw: unknown): unknown[] {
 /**
  * 子表可填字段：去掉指向主表的关联字段。
  * 其余关联字段（如「合同客户名称」指向客户表）保留：既可作为带出目标，也可手动改选。
+ * 按配置中的字段顺序排列，并过滤被隐藏的字段。
  */
 export function subTargets(sub: DocSubConfig | DocSubMeta, fields: FieldMetaLite[]): FieldMetaLite[] {
-  return fields.filter(
+  const hidden = new Set(sub.hiddenFieldIds ?? []);
+  const base = fields.filter(
     (f) =>
       f.id !== sub.linkFieldId &&
       !f.unsupported &&
+      !hidden.has(f.id) &&
       (isEditableType(f.type) || isLinkType(f.type)),
   );
+  const order = sub.fieldOrder ?? [];
+  if (!order.length) return base;
+  const rank = new Map(order.map((id, i) => [id, i]));
+  return [...base].sort((a, b) => {
+    const ra = rank.get(a.id);
+    const rb = rank.get(b.id);
+    if (ra === undefined && rb === undefined) return 0;
+    if (ra === undefined) return 1;
+    if (rb === undefined) return -1;
+    return ra - rb;
+  });
 }

@@ -421,6 +421,50 @@ export async function listUserCandidates(
   return Array.from(map, ([id, name]) => ({ id, name }));
 }
 
+/** 人员来源候选项缓存：同一「来源表+人员字段+筛选值」短时间内复用，避免逐行重复请求 */
+const userSourceCache = new Map<string, { at: number; list: UserCandidate[] }>();
+const USER_SOURCE_TTL = 60 * 1000;
+
+/**
+ * 人员字段候选来源：读取「来源表」的某个人员字段取值作为选项。
+ * 传 filterFieldId + filterValue 时按关联字段筛选（如只取当前客户下的负责人）。
+ */
+export async function listUserCandidatesBySource(
+  sourceTableId: string,
+  sourceFieldId: string,
+  filterFieldId?: string,
+  filterValue?: string,
+): Promise<UserCandidate[]> {
+  if (!sourceTableId || !sourceFieldId) return [];
+  const value = (filterValue ?? '').trim();
+  const key = `${sourceTableId}|${sourceFieldId}|${filterFieldId ?? ''}|${value}`;
+  const hit = userSourceCache.get(key);
+  if (hit && Date.now() - hit.at < USER_SOURCE_TTL) return hit.list;
+
+  const fields = await listFieldsCached(sourceTableId);
+  const res = await listRecords(sourceTableId, {
+    pageSize: 200,
+    filterItems:
+      filterFieldId && value
+        ? [{ fieldId: filterFieldId, operator: 'contains', value }]
+        : [],
+    fields,
+  });
+  const map = new Map<string, string>();
+  res.records.forEach((row) => {
+    const raw = row.fields[sourceFieldId];
+    const arr = Array.isArray(raw) ? raw : [raw];
+    arr.forEach((u: any) => {
+      if (u && typeof u === 'object' && u.id) {
+        map.set(String(u.id), String(u.name ?? u.enName ?? u.en_name ?? u.id));
+      }
+    });
+  });
+  const list = Array.from(map, ([id, name]) => ({ id, name }));
+  userSourceCache.set(key, { at: Date.now(), list });
+  return list;
+}
+
 export interface LinkCandidate {
   id: string;
   name: string;

@@ -8,6 +8,7 @@ import type {
   FilterItem,
   LinkRule,
   RecordRow,
+  UserFieldRule,
 } from '../../types';
 import { uid, visibleFieldIds } from '../../utils/configOps';
 import { fieldLabel } from '../../utils/validator';
@@ -364,6 +365,10 @@ export function DocForm({
 
   /** 级联关联规则（子表关联字段按本行依赖过滤候选，支持内联新建） */
   const linkRules = useMemo<LinkRule[]>(() => doc?.linkRules ?? [], [doc?.linkRules]);
+  /** 人员字段候选来源规则（引用其他表人员字段，可按条件筛选） */
+  const userRules = useMemo<UserFieldRule[]>(() => doc?.userRules ?? [], [doc?.userRules]);
+  const userRuleOf = (tableId: string | undefined, fieldId: string): UserFieldRule | undefined =>
+    tableId ? userRules.find((r) => r.tableId === tableId && r.fieldId === fieldId) : undefined;
 
   /** 展示分组内的字段 id（用于区分「仅带出」的额外字段） */
   const groupFieldIds = useMemo(() => {
@@ -573,8 +578,11 @@ export function DocForm({
   /** 编辑态：用已有记录初始化主表行（历史值按普通值载入，不再强行重算映射） */
   const editMainRow = (row: RecordRow): MainRowState => {
     const values: Record<string, FormValue> = {};
-    mainDisplay.forEach((f) => {
-      values[f.id] = toFormValue(row.fields?.[f.id], f);
+    // 除展示字段外，也载入关联/可编辑字段：人员来源规则可能用未展示的关联字段做筛选条件
+    fields.forEach((f) => {
+      if (isEditableType(f.type) || isLinkType(f.type)) {
+        values[f.id] = toFormValue(row.fields?.[f.id], f);
+      }
     });
     const contractIds = contractField ? extractLinkIds(row.fields?.[contractField.id]) : [];
     return {
@@ -788,6 +796,31 @@ export function DocForm({
     const preset = sub.preset?.[field.id];
     if (preset !== undefined) return { value: preset, auto: true };
     return subValueOf(row, sub, field, resolved);
+  };
+
+  /** 人员来源规则的筛选值：主表行条件字段的关联记录 id（取第一个） */
+  const mainRuleValueOf = (row: MainRowState, rule?: UserFieldRule): string => {
+    if (!rule?.filterFieldId || !rule.filterValueFieldId) return '';
+    const f = fieldMap.get(rule.filterValueFieldId);
+    if (!f) return '';
+    const v = mainValueOf(row, f);
+    return Array.isArray(v) ? String(v[0] ?? '') : '';
+  };
+
+  /** 子表人员来源规则的筛选值：本行（或主表行）条件字段的关联记录 id */
+  const subRuleValueOf = (
+    row: MainRowState,
+    sub: SubRowState,
+    rule?: UserFieldRule,
+  ): string => {
+    if (!rule?.filterFieldId || !rule.filterValueFieldId) return '';
+    if (rule.valueScope === 'main') return mainRuleValueOf(row, rule);
+    const sm = meta?.subMetas.find((m) => m.tableId === rule.tableId);
+    const f = sm?.fields.find((x) => x.id === rule.filterValueFieldId);
+    if (!f) return '';
+    const resolved = subResolved.get(rule.tableId)?.get(f.id);
+    const v = subFieldValue(row, sub, f, resolved).value;
+    return Array.isArray(v) ? String(v[0] ?? '') : '';
   };
 
   const ruleOf = (tableId: string, fieldId: string): LinkRule | undefined =>
@@ -1440,7 +1473,10 @@ export function DocForm({
                               }
                               options={optionsOf(sm.tableId, field)}
                               userOptions={userOptionsOf(sm.tableId, field)}
+                              userRule={userRuleOf(sm.tableId, field.id)}
+                              ruleValue={subRuleValueOf(row, sub, userRuleOf(sm.tableId, field.id))}
                               linkTableId={field.linkTableId}
+                              recordId={sub.recordId}
                               label={fieldLabel(field, cfgMap.get(field.id))}
                               fallbackText={displayText(
                                 value,
@@ -1601,6 +1637,7 @@ export function DocForm({
                       const required = config.fields.some(
                         (c) => c.fieldId === field.id && c.required,
                       );
+                      const userRule = userRuleOf(config.tableId, field.id);
                       return (
                         <div className={`form-item${isMissing ? ' missing' : ''}`} key={field.id}>
                           <label className="form-label">
@@ -1637,7 +1674,10 @@ export function DocForm({
                               }
                               options={optionsOf(config.tableId, field)}
                               userOptions={userOptionsOf(config.tableId, field)}
+                              userRule={userRule}
+                              ruleValue={mainRuleValueOf(row, userRule)}
                               linkTableId={field.linkTableId}
+                              recordId={editing ? record?.recordId : undefined}
                               label={fieldLabel(field, cfgMap.get(field.id))}
                             />
                           )}
