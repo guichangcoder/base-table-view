@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useState } from 'react';
+import { Fragment, useEffect, useMemo, useState } from 'react';
+import type { DragEvent } from 'react';
 import { Button, Input, Select, Spin, Switch, Tag } from '@douyinfe/semi-ui';
 import { FieldType } from '@lark-base-open/js-sdk';
 import type {
@@ -25,6 +26,17 @@ interface Props {
 
 const AUTO = '';
 const NONE = '__none__';
+
+interface SubDragState {
+  index: number;
+  fieldId: string;
+}
+
+interface SubDropHint {
+  index: number;
+  /** 插入间隙，0 ~ 该子表字段数 */
+  gap: number;
+}
 
 interface SourceGroup {
   src: DocSource;
@@ -106,6 +118,14 @@ export function DocSection({ config, fields, tables, onChange }: Props) {
   /** 人员字段来源表字段：tableId → 字段元信息 */
   const [userSourceFieldMap, setUserSourceFieldMap] = useState<Record<string, FieldMetaLite[]>>({});
   const [loading, setLoading] = useState(false);
+  /** 子表字段拖拽排序状态 */
+  const [subDrag, setSubDrag] = useState<SubDragState | null>(null);
+  const [subDrop, setSubDrop] = useState<SubDropHint | null>(null);
+
+  const resetSubDrag = () => {
+    setSubDrag(null);
+    setSubDrop(null);
+  };
 
   const fieldMap = useMemo(() => new Map(fields.map((f) => [f.id, f])), [fields]);
   const linkFields = fields.filter((f) => isLinkType(f.type));
@@ -333,18 +353,44 @@ export function DocSection({ config, fields, tables, onChange }: Props) {
     });
   };
 
-  const moveSubField = (
+  /** 拖拽过程中按鼠标纵向位置计算插入间隙 */
+  const handleSubDragOver = (e: DragEvent<HTMLDivElement>, index: number) => {
+    if (!subDrag || subDrag.index !== index) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = 'move';
+    const rows = Array.from(e.currentTarget.querySelectorAll<HTMLElement>('[data-sub-field]'));
+    let gap = rows.length;
+    for (let i = 0; i < rows.length; i += 1) {
+      const rect = rows[i].getBoundingClientRect();
+      if (e.clientY < rect.top + rect.height / 2) {
+        gap = i;
+        break;
+      }
+    }
+    setSubDrop((prev) =>
+      prev && prev.index === index && prev.gap === gap ? prev : { index, gap },
+    );
+  };
+
+  /** 放下时把拖拽字段移动到目标间隙，并落盘新的字段顺序 */
+  const handleSubDrop = (
+    e: DragEvent<HTMLDivElement>,
     index: number,
-    sub: DocSubConfig,
     list: FieldMetaLite[],
-    from: number,
-    dir: -1 | 1,
   ) => {
-    const to = from + dir;
-    if (to < 0 || to >= list.length) return;
-    const ids = list.map((f) => f.id);
-    [ids[from], ids[to]] = [ids[to], ids[from]];
-    updateSub(index, { fieldOrder: ids });
+    e.preventDefault();
+    const fromId = subDrag?.index === index ? subDrag.fieldId : '';
+    const gap = subDrop?.index === index ? subDrop.gap : list.length;
+    if (fromId) {
+      const ids = list.map((f) => f.id);
+      const from = ids.indexOf(fromId);
+      if (from >= 0) {
+        const [moved] = ids.splice(from, 1);
+        ids.splice(gap > from ? gap - 1 : gap, 0, moved);
+        updateSub(index, { fieldOrder: ids });
+      }
+    }
+    resetSubDrag();
   };
 
   const toggleSubField = (index: number, sub: DocSubConfig, fieldId: string, visible: boolean) => {
@@ -660,6 +706,13 @@ export function DocSection({ config, fields, tables, onChange }: Props) {
                 (f) => isLinkType(f.type) && (!f.linkTableId || f.linkTableId === config.tableId),
               );
               const targets = targetCandidates(subFields, sub.linkFieldId, true);
+              /** 当前子表可配置的字段，按已保存的顺序排列 */
+              const orderedFields = orderedSubTargets(
+                sub,
+                subFields.filter(
+                  (f) => !f.unsupported && !f.isButton && f.id !== sub.linkFieldId,
+                ),
+              );
               // 子表上指向客户档案的关联字段：可一键从合同的客户关联字段带出
               const customerLinkTarget = customerTableId
                 ? targets.find((f) => isLinkType(f.type) && f.linkTableId === customerTableId)
@@ -761,44 +814,59 @@ export function DocSection({ config, fields, tables, onChange }: Props) {
                     <div className="doc-cfg-row doc-cfg-block">
                       <span className="doc-cfg-label">字段顺序与显示</span>
                       <div className="doc-cfg-input">
-                        {orderedSubTargets(
-                          sub,
-                          subFields.filter(
-                            (f) => !f.unsupported && !f.isButton && f.id !== sub.linkFieldId,
-                          ),
-                        ).map((f, fi, arr) => {
-                          const hidden = (sub.hiddenFieldIds ?? []).includes(f.id);
-                          return (
-                            <div className="sub-field-row" key={f.id}>
-                              <span className="sub-field-name">
-                                {f.name}
-                                {f.type === FT.Attachment ? '（附件，可上传）' : ''}
-                              </span>
-                              <Button
-                                size="small"
-                                theme="borderless"
-                                disabled={fi === 0}
-                                onClick={() => moveSubField(idx, sub, arr, fi, -1)}
-                              >
-                                ↑
-                              </Button>
-                              <Button
-                                size="small"
-                                theme="borderless"
-                                disabled={fi === arr.length - 1}
-                                onClick={() => moveSubField(idx, sub, arr, fi, 1)}
-                              >
-                                ↓
-                              </Button>
-                              <Switch
-                                size="small"
-                                checked={!hidden}
-                                onChange={(v) => toggleSubField(idx, sub, f.id, !!v)}
-                              />
-                              <span className="cfg-hint">{hidden ? '隐藏' : '显示'}</span>
-                            </div>
-                          );
-                        })}
+                        <div
+                          className={`sub-field-list${
+                            subDrop?.index === idx ? ' is-drop-target' : ''
+                          }`}
+                          onDragOver={(e) => handleSubDragOver(e, idx)}
+                          onDrop={(e) => handleSubDrop(e, idx, orderedFields)}
+                        >
+                          {orderedFields.map((f, fi) => {
+                            const hidden = (sub.hiddenFieldIds ?? []).includes(f.id);
+                            return (
+                              <Fragment key={f.id}>
+                                {subDrop?.index === idx && subDrop.gap === fi ? (
+                                  <span className="sub-field-drop-line" />
+                                ) : null}
+                                <div
+                                  className={`sub-field-row draggable${
+                                    subDrag?.index === idx && subDrag.fieldId === f.id
+                                      ? ' dragging'
+                                      : ''
+                                  }`}
+                                  draggable
+                                  data-sub-field
+                                  onDragStart={(e) => {
+                                    e.dataTransfer.effectAllowed = 'move';
+                                    e.dataTransfer.setData('text/plain', f.id);
+                                    setSubDrag({ index: idx, fieldId: f.id });
+                                  }}
+                                  onDragEnd={resetSubDrag}
+                                >
+                                  <span className="field-chip-grip" aria-hidden>
+                                    ⠿
+                                  </span>
+                                  <span className="sub-field-name">
+                                    {f.name}
+                                    {f.type === FT.Attachment ? '（附件，可上传）' : ''}
+                                  </span>
+                                  <Switch
+                                    size="small"
+                                    checked={!hidden}
+                                    onChange={(v) => toggleSubField(idx, sub, f.id, !!v)}
+                                  />
+                                  <span className="cfg-hint">{hidden ? '隐藏' : '显示'}</span>
+                                </div>
+                              </Fragment>
+                            );
+                          })}
+                          {subDrop?.index === idx && subDrop.gap === orderedFields.length ? (
+                            <span className="sub-field-drop-line" />
+                          ) : null}
+                        </div>
+                        <p className="cfg-hint" style={{ marginTop: 6 }}>
+                          按住字段行拖动即可自由调整顺序，开关控制该字段是否展示。
+                        </p>
                       </div>
                     </div>
                   ) : null}

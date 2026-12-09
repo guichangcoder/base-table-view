@@ -1,29 +1,16 @@
 import { useEffect, useRef, useState } from 'react';
 import type { ChangeEvent } from 'react';
-import {
-  Button,
-  DatePicker,
-  Input,
-  InputNumber,
-  Modal,
-  Select,
-  Switch,
-  Tag,
-  Toast,
-} from '@douyinfe/semi-ui';
+import { Button, DatePicker, Input, InputNumber, Select, Switch, Tag, Toast } from '@douyinfe/semi-ui';
 import { FieldType } from '@lark-base-open/js-sdk';
 import type { FieldMetaLite, UserFieldRule } from '../../types';
-import {
-  getAttachmentUrl,
-  uploadAttachments,
-  type SelectOptionLite,
-} from '../../services/baseService';
+import { uploadAttachments, type SelectOptionLite } from '../../services/baseService';
 import {
   listUserCandidatesBySource,
   type UserCandidate,
 } from '../../services/recordService';
 import type { AttachmentValue, FormValue } from '../../utils/valueConverter';
 import { typeLabel } from '../config/FieldSection';
+import { AttachmentPreview } from '../AttachmentPreview';
 import { LinkFieldSelect } from './LinkFieldSelect';
 
 const FT = FieldType as any;
@@ -142,36 +129,6 @@ export function FieldEditor({
   const v = value;
   const fileRef = useRef<HTMLInputElement | null>(null);
   const [uploading, setUploading] = useState(false);
-  /** 附件预览弹窗：url 为本地 blob 或宿主换取的可访问地址 */
-  const [preview, setPreview] = useState<{ name: string; url: string; type: string } | null>(
-    null,
-  );
-  const [previewingToken, setPreviewingToken] = useState('');
-
-  /** 预览单个附件：新上传文件直接用本地地址，已保存附件向宿主换取地址 */
-  const openPreview = async (a: AttachmentValue) => {
-    let url = a.url ?? '';
-    if (!url) {
-      try {
-        setPreviewingToken(a.token);
-        url = await getAttachmentUrl(
-          a.token,
-          a.permission?.fieldId ?? field.id,
-          a.permission?.recordId ?? recordId,
-        );
-      } catch (err) {
-        Toast.error(`附件预览失败：${String((err as Error)?.message ?? err)}`);
-        return;
-      } finally {
-        setPreviewingToken('');
-      }
-    }
-    if (!url) {
-      Toast.error('未获取到附件地址');
-      return;
-    }
-    setPreview({ name: a.name || '附件预览', url, type: a.type ?? '' });
-  };
 
   /** 移除附件；本地 blob 地址随之释放 */
   const removeAttachment = (list: AttachmentValue[], token: string) => {
@@ -296,39 +253,15 @@ export function FieldEditor({
       const list = Array.isArray(v)
         ? (v as AttachmentValue[]).filter((a) => !!a && !!a.token)
         : [];
-      const path = (preview?.url ?? '').split('?')[0].toLowerCase();
-      const isImage = preview
-        ? /^image\//.test(preview.type) || /\.(png|jpe?g|gif|webp|bmp|svg)$/.test(path)
-        : false;
-      const isPdf = preview
-        ? preview.type === 'application/pdf' || path.endsWith('.pdf')
-        : false;
       return (
         <div className="form-attach">
           {list.length ? (
-            <div className="form-attach-list">
-              {list.map((a) => (
-                <Tag
-                  key={a.token}
-                  size="small"
-                  className="form-attach-tag"
-                  onClick={() => void openPreview(a)}
-                >
-                  {previewingToken === a.token ? '读取中…' : a.name || '附件'}
-                  <span
-                    className="form-attach-remove"
-                    role="button"
-                    aria-label="移除附件"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      removeAttachment(list, a.token);
-                    }}
-                  >
-                    ×
-                  </span>
-                </Tag>
-              ))}
-            </div>
+            <AttachmentPreview
+              items={list}
+              fieldId={field.id}
+              recordId={recordId}
+              onRemove={(token) => removeAttachment(list, token)}
+            />
           ) : null}
           <input
             ref={fileRef}
@@ -345,36 +278,6 @@ export function FieldEditor({
           >
             上传附件
           </Button>
-
-          <Modal
-            title={preview?.name ?? '附件预览'}
-            visible={!!preview}
-            footer={null}
-            width={820}
-            onCancel={() => setPreview(null)}
-          >
-            {preview && isImage ? (
-              <div className="attach-preview-body">
-                <img src={preview.url} alt={preview.name} className="attach-preview-img" />
-              </div>
-            ) : preview && isPdf ? (
-              <iframe
-                title={preview.name}
-                src={preview.url}
-                className="attach-preview-frame"
-              />
-            ) : preview ? (
-              <div className="attach-preview-body">
-                <p className="cfg-hint">该附件类型暂不支持内嵌预览，可打开或下载后查看。</p>
-                <Button
-                  theme="solid"
-                  onClick={() => window.open(preview.url, '_blank', 'noopener,noreferrer')}
-                >
-                  打开 / 下载附件
-                </Button>
-              </div>
-            ) : null}
-          </Modal>
         </div>
       );
     }

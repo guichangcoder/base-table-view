@@ -1,9 +1,15 @@
 import { useEffect, useState } from 'react';
 import type { CSSProperties } from 'react';
 import { Empty, Spin } from '@douyinfe/semi-ui';
+import { FieldType } from '@lark-base-open/js-sdk';
 import type { DocSubConfig, FieldMetaLite, PluginData, RecordRow } from '../../types';
 import { isButtonField, visibleFieldIds } from '../../utils/configOps';
-import { displayCell, formatCellValue } from '../../utils/valueConverter';
+import {
+  displayCell,
+  formatCellValue,
+  toFormValue,
+  type AttachmentValue,
+} from '../../utils/valueConverter';
 import { hexToRgba, toneOf } from '../../utils/palette';
 import { fieldLabel } from '../../utils/validator';
 import { isLinkType, loadViewMeta } from '../../services/baseService';
@@ -14,6 +20,7 @@ import {
   listRecords,
   userFieldIdsOf,
 } from '../../services/recordService';
+import { AttachmentPreview } from '../AttachmentPreview';
 import { RecordButton } from './RecordButton';
 
 interface Props {
@@ -219,6 +226,10 @@ function SubTableBlock({
                 <tr key={row.recordId}>
                   <td className="sub-col-index">{i + 1}</td>
                   {cols.map((c) => {
+                    const isAttach = c.type === FieldType.Attachment;
+                    const attachItems = isAttach
+                      ? (toFormValue(row.fields[c.id], c) as AttachmentValue[])
+                      : [];
                     const raw = displayCell(row, c.id);
                     const text = isLinkType(c.type)
                       ? extractLinkIds(raw)
@@ -228,7 +239,20 @@ function SubTableBlock({
                       : formatCellValue(raw, c);
                     return (
                       <td key={c.id} title={text}>
-                        {text || '—'}
+                        {isAttach ? (
+                          attachItems.length ? (
+                            <AttachmentPreview
+                              items={attachItems}
+                              fieldId={c.id}
+                              recordId={row.recordId}
+                              className="detail-attach"
+                            />
+                          ) : (
+                            '—'
+                          )
+                        ) : (
+                          text || '—'
+                        )}
                       </td>
                     );
                   })}
@@ -317,8 +341,13 @@ export function RecordDetail({ config, fields, record, pending, onButtonTriggere
                 if (!field) return null;
                 const cfg = cfgMap.get(id);
                 const text = formatCellValue(displayCell(record, id), field);
+                const isAttach = field.type === FieldType.Attachment;
+                const attachItems = isAttach
+                  ? (toFormValue(record.fields[id], field) as AttachmentValue[])
+                  : [];
                 const highlight = cfg?.emphasis?.highlight;
                 const hlColor = cfg?.emphasis?.color ?? group.color;
+                const hasValue = isAttach ? attachItems.length > 0 : !!text;
                 return (
                   <div className="field-item" key={id}>
                     <div className="field-label">
@@ -339,13 +368,26 @@ export function RecordDetail({ config, fields, record, pending, onButtonTriggere
                       />
                     ) : (
                       <div
-                        className={`field-value${text ? '' : ' empty'}`}
+                        className={`field-value${hasValue ? '' : ' empty'}`}
                         style={{
                           ...valueStyle(cfg?.emphasis),
                           ...(highlight ? { background: hexToRgba(hlColor, 0.14) } : null),
                         }}
                       >
-                        {text || '—'}
+                        {isAttach ? (
+                          attachItems.length ? (
+                            <AttachmentPreview
+                              items={attachItems}
+                              fieldId={id}
+                              recordId={record.recordId}
+                              className="detail-attach"
+                            />
+                          ) : (
+                            '—'
+                          )
+                        ) : (
+                          text || '—'
+                        )}
                       </div>
                     )}
                   </div>
