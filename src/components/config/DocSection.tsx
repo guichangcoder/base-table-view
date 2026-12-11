@@ -1,6 +1,6 @@
 import { Fragment, useEffect, useMemo, useState } from 'react';
 import type { DragEvent } from 'react';
-import { Button, Input, Select, Spin, Switch, Tag } from '@douyinfe/semi-ui';
+import { Button, Input, Select, Spin, Switch, Tag, Toast } from '@douyinfe/semi-ui';
 import { FieldType } from '@lark-base-open/js-sdk';
 import type {
   DocMapping,
@@ -9,6 +9,7 @@ import type {
   FieldMetaLite,
   LinkRule,
   PluginData,
+  RelatedPickRule,
   TableMetaLite,
   UserFieldRule,
 } from '../../types';
@@ -115,6 +116,8 @@ export function DocSection({ config, fields, tables, onChange }: Props) {
   const [subFieldMap, setSubFieldMap] = useState<Record<string, FieldMetaLite[]>>({});
   /** 子表关联字段指向的数据表字段（用于级联匹配字段、新建字段候选） */
   const [linkTableFields, setLinkTableFields] = useState<Record<string, FieldMetaLite[]>>({});
+  /** 关联记录取值规则涉及的目标表字段：tableId → 字段元信息 */
+  const [pickTableFields, setPickTableFields] = useState<Record<string, FieldMetaLite[]>>({});
   /** 人员字段来源表字段：tableId → 字段元信息 */
   const [userSourceFieldMap, setUserSourceFieldMap] = useState<Record<string, FieldMetaLite[]>>({});
   const [loading, setLoading] = useState(false);
@@ -219,14 +222,53 @@ export function DocSection({ config, fields, tables, onChange }: Props) {
       onChange(next);
       return;
     }
-    // 子表被移除后，属于该表的级联规则与人员来源规则一并清理，避免残留配置继续落盘
+    // 子表被移除后，属于该表的级联规则、人员来源与关联记录取值规则一并清理
     const docNext = next.doc;
     onChange(
       updateDoc(next, {
         linkRules: (docNext?.linkRules ?? []).filter((r) => r.tableId !== tableId),
         userRules: (docNext?.userRules ?? []).filter((r) => r.tableId !== tableId),
+        relatedPickRules: (docNext?.relatedPickRules ?? []).filter(
+          (r) => r.tableId !== tableId,
+        ),
       }),
     );
+  };
+
+  /** 更换子表：清空字段级配置，并移除旧表上的关联记录取值规则 */
+  const changeSubTable = (index: number, tableId: string) => {
+    const oldId = subs[index]?.tableId;
+    const next = updateDoc(config, {
+      subs: subs.map((s, i) =>
+        i === index
+          ? {
+              ...s,
+              tableId,
+              linkFieldId: '',
+              required: [],
+              mapping: undefined,
+              linkSearchFields: undefined,
+              fieldOrder: undefined,
+              hiddenFieldIds: undefined,
+            }
+          : s,
+      ),
+    });
+    if (!oldId) {
+      onChange(next);
+      return;
+    }
+    onChange({
+      ...next,
+      doc: next.doc
+        ? {
+            ...next.doc,
+            relatedPickRules: (next.doc.relatedPickRules ?? []).filter(
+              (r) => r.tableId !== oldId,
+            ),
+          }
+        : next.doc,
+    });
   };
 
   // 子表关联字段指向的表：读取字段用于「级联关联」配置
@@ -270,6 +312,37 @@ export function DocSection({ config, fields, tables, onChange }: Props) {
         .join('|'),
     [userRules],
   );
+
+  /** 关联记录取值规则与目标表字段 */
+  const pickRules = doc.relatedPickRules ?? [];
+  const pickSourceKey = useMemo(
+    () =>
+      Array.from(new Set(pickRules.map((r) => r.sourceTableId).filter(Boolean)))
+        .sort()
+        .join('|'),
+    [pickRules],
+  );
+
+  useEffect(() => {
+    const ids = pickSourceKey.split('|').filter(Boolean);
+    if (!ids.length) {
+      setPickTableFields({});
+      return;
+    }
+    let alive = true;
+    Promise.all(
+      ids.map((id) =>
+        listFields(id)
+          .then((list) => [id, list.filter((f) => !f.unsupported)] as const)
+          .catch(() => [id, [] as FieldMetaLite[]] as const),
+      ),
+    ).then((entries) => {
+      if (alive) setPickTableFields(Object.fromEntries(entries));
+    });
+    return () => {
+      alive = false;
+    };
+  }, [pickSourceKey]);
 
   useEffect(() => {
     const ids = userSourceKey.split('|').filter(Boolean);
@@ -402,6 +475,39 @@ export function DocSection({ config, fields, tables, onChange }: Props) {
       ? sub.required ?? []
       : (sub.required ?? []).filter((id) => id !== fieldId);
     updateSub(index, { hiddenFieldIds: Array.from(hidden), required });
+  };
+
+  /** 关联记录取值规则：增删改 */
+  const patchPickRules = (list: RelatedPickRule[]) =>
+    onChange(updateDoc(config, { relatedPickRules: list }));
+
+  const updatePickRule = (index: number, patch: Partial<RelatedPickRule>) => {
+    patchPickRules(pickRules.map((r, i) => (i === index ? { ...r, ...patch } : r)));
+  };
+
+  const removePickRule = (index: number) => {
+    patchPickRules(pickRules.filter((_, i) => i !== index));
+  };
+
+  const addPickRule = () => {
+    const tableId = config.tableId as string;
+    const first = fields.find(
+      (f) => !f.unsupported && !f.isButton && (isLinkType(f.type) || f.type === FT.Text),
+    );
+    if (!tableId || !first) {
+      Toast.warning('当前主表没有可配置的文本或关联字段');
+      return;
+    }
+    patchPickRules([
+      ...pickRules,
+      {
+        tableId,
+        fieldId: first.id,
+        sourceFieldId: '',
+        sourceTableId: '',
+        createFieldIds: [],
+      },
+    ]);
   };
 
   /**
@@ -764,16 +870,7 @@ export function DocSection({ config, fields, tables, onChange }: Props) {
                       onChange={(v) => {
                         const tableId = String(v ?? '');
                         if (tableId === sub.tableId) return;
-                        // 换表后旧的字段级配置全部失效，一并清空，避免残留配置干扰下一轮编辑
-                        updateSub(idx, {
-                          tableId,
-                          linkFieldId: '',
-                          required: [],
-                          mapping: undefined,
-                          linkSearchFields: undefined,
-                          fieldOrder: undefined,
-                          hiddenFieldIds: undefined,
-                        });
+                        changeSubTable(idx, tableId);
                       }}
                     />
                   </div>
@@ -1133,6 +1230,187 @@ export function DocSection({ config, fields, tables, onChange }: Props) {
             >
               + 新增子表
             </Button>
+          </div>
+
+          <div className="doc-map">
+            <div className="doc-map-head">
+              <h3>关联记录取值（客户档案关联记录）</h3>
+              <span className="cfg-hint">
+                为文本 / 关联字段指定候选项：来源为客户档案上的反向关联字段（如客户地址、客户联系人）。
+                文本字段选中后回填名称，关联字段保存记录关联；可配置新建字段，新建记录会自动回写当前客户。
+              </span>
+            </div>
+            {!customerTableId ? (
+              <div className="cfg-empty">请先配置合同表上的客户关联字段</div>
+            ) : !customerFields.some((f) => isLinkType(f.type)) ? (
+              <div className="cfg-empty">客户档案上暂无可用的关联字段（地址 / 联系人）</div>
+            ) : (
+              <>
+                {pickRules.map((rule, idx) => {
+                  const isMain = rule.tableId === config.tableId;
+                  const subCfg = subs.find((s) => s.tableId === rule.tableId);
+                  const localFields = (
+                    isMain ? fields : subFieldMap[rule.tableId] ?? []
+                  ).filter(
+                    (f) =>
+                      !f.unsupported &&
+                      !f.isButton &&
+                      (isLinkType(f.type) || f.type === FT.Text) &&
+                      (!subCfg || f.id !== subCfg.linkFieldId),
+                  );
+                  const targetId = rule.sourceTableId;
+                  const targetFields = pickTableFields[targetId] ?? [];
+                  const backLinkOptions = targetFields.filter(
+                    (f) => isLinkType(f.type) && f.linkTableId === customerTableId,
+                  );
+                  const createOptions = targetFields
+                    .filter(
+                      (f) =>
+                        isEditableType(f.type) &&
+                        !isReadonlyType(f.type) &&
+                        f.id !== rule.backLinkFieldId,
+                    )
+                    .map((f) => ({ label: f.name, value: f.id }));
+                  return (
+                    <div className="pick-rule-row" key={`pick-${idx}`}>
+                      <div className="pick-rule-line">
+                        <Select
+                          size="small"
+                          className="pick-rule-table"
+                          value={rule.tableId}
+                          optionList={[
+                            { label: '主表', value: config.tableId ?? '' },
+                            ...subs
+                              .filter((s) => !!s.tableId)
+                              .map((s, i) => ({
+                                label: `子表${i + 1}：${
+                                  tables.find((t) => t.id === s.tableId)?.name ?? '未命名'
+                                }`,
+                                value: s.tableId,
+                              })),
+                          ]}
+                          onChange={(v) =>
+                            updatePickRule(idx, {
+                              tableId: String(v ?? ''),
+                              fieldId: '',
+                              sourceFieldId: '',
+                              sourceTableId: '',
+                              backLinkFieldId: undefined,
+                              createFieldIds: [],
+                            })
+                          }
+                        />
+                        <Select
+                          size="small"
+                          className="pick-rule-field"
+                          value={rule.fieldId}
+                          placeholder="选择字段"
+                          optionList={localFields.map((f) => ({
+                            label: `${f.name}${isLinkType(f.type) ? '（关联）' : ''}`,
+                            value: f.id,
+                          }))}
+                          onChange={(v) => updatePickRule(idx, { fieldId: String(v ?? '') })}
+                        />
+                        <Select
+                          size="small"
+                          className="pick-rule-source"
+                          value={rule.sourceFieldId}
+                          placeholder="客户档案关联字段"
+                          optionList={customerFields
+                            .filter((f) => isLinkType(f.type))
+                            .map((f) => ({ label: f.name, value: f.id }))}
+                          onChange={(v) => {
+                            const sourceId = String(v ?? '');
+                            const sourceField = customerFields.find((f) => f.id === sourceId);
+                            updatePickRule(idx, {
+                              sourceFieldId: sourceId,
+                              sourceTableId: sourceField?.linkTableId ?? '',
+                              backLinkFieldId: undefined,
+                              createFieldIds: [],
+                            });
+                          }}
+                        />
+                        <Button
+                          size="small"
+                          theme="borderless"
+                          type="danger"
+                          onClick={() => removePickRule(idx)}
+                        >
+                          删除
+                        </Button>
+                      </div>
+                      {rule.sourceFieldId ? (
+                        <div className="pick-rule-line pick-rule-create">
+                          <span className="cfg-hint">允许新建</span>
+                          <Switch
+                            size="small"
+                            checked={!!rule.allowCreate}
+                            onChange={(v) =>
+                              updatePickRule(idx, {
+                                allowCreate: !!v,
+                                ...(v ? {} : { createFieldIds: [] }),
+                              })
+                            }
+                          />
+                          {rule.allowCreate ? (
+                            <>
+                              <Select
+                                size="small"
+                                className="pick-rule-backlink"
+                                value={rule.backLinkFieldId ?? ''}
+                                placeholder="新建时回写客户的关联字段"
+                                optionList={backLinkOptions.map((f) => ({
+                                  label: f.name,
+                                  value: f.id,
+                                }))}
+                                onChange={(v) =>
+                                  updatePickRule(idx, { backLinkFieldId: String(v ?? '') })
+                                }
+                              />
+                              <Select
+                                size="small"
+                                multiple
+                                className="pick-rule-create-fields"
+                                value={rule.createFieldIds ?? []}
+                                placeholder="新建弹窗可填字段"
+                                optionList={createOptions}
+                                onChange={(v) =>
+                                  updatePickRule(idx, {
+                                    createFieldIds: (Array.isArray(v) ? v : []).map(String),
+                                  })
+                                }
+                              />
+                            </>
+                          ) : null}
+                        </div>
+                      ) : null}
+                      {!targetId ? (
+                        <div className="cfg-hint">请选择一个指向地址 / 联系人表的来源字段</div>
+                      ) : null}
+                      {(() => {
+                        const fieldMeta = localFields.find((f) => f.id === rule.fieldId);
+                        if (
+                          fieldMeta &&
+                          isLinkType(fieldMeta.type) &&
+                          fieldMeta.linkTableId &&
+                          fieldMeta.linkTableId !== rule.sourceTableId
+                        ) {
+                          return (
+                            <div className="cfg-hint">
+                              来源字段指向的数据表与目标关联字段不一致，请检查选择
+                            </div>
+                          );
+                        }
+                        return null;
+                      })()}
+                    </div>
+                  );
+                })}
+                <Button size="small" theme="outline" onClick={addPickRule}>
+                  + 添加关联记录取值规则
+                </Button>
+              </>
+            )}
           </div>
         </>
       )}

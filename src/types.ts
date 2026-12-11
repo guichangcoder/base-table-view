@@ -194,6 +194,28 @@ export interface LinkRule {
 }
 
 /**
+ * 关联记录取值规则：字段值从「客户档案上反向关联的记录」中选择。
+ * 例：子表「客户地址」从客户档案的地址关联字段中单选；
+ * 文本字段「项目对接人」从客户档案的联系人关联字段中选姓名。
+ */
+export interface RelatedPickRule {
+  /** 规则所在表：主表为 config.tableId，子表为子表 id */
+  tableId: string;
+  /** 本表字段 id（文本或关联字段） */
+  fieldId: string;
+  /** 客户档案上指向候选记录表的反向关联字段 id */
+  sourceFieldId: string;
+  /** 候选记录所在数据表 id（= 来源字段的 linkTableId） */
+  sourceTableId: string;
+  /** 新建记录时写入的「目标表指向客户档案」的关联字段 id */
+  backLinkFieldId?: string;
+  /** 新建弹窗可由管理员勾选的字段 id */
+  createFieldIds?: string[];
+  /** 是否允许在表单内新建候选记录 */
+  allowCreate?: boolean;
+}
+
+/**
  * 主子表单据（如「项目立项单」）新增页配置。
  * 合同字段按映射自动带出到主表并置只读；可配置多张子表，各自指定带出字段与来源。
  */
@@ -213,6 +235,8 @@ export interface DocConfig {
   linkRules?: LinkRule[];
   /** 人员字段候选来源规则（主表 / 子表） */
   userRules?: UserFieldRule[];
+  /** 关联记录取值规则（从客户档案反向关联的地址 / 联系人中选择，支持新建） */
+  relatedPickRules?: RelatedPickRule[];
 }
 
 /** 持久化根对象（customConfig） */

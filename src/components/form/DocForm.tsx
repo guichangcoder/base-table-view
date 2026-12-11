@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useState } from 'react';
-import { Banner, Button, Empty, Modal, Spin, Tag, Toast } from '@douyinfe/semi-ui';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { Banner, Button, Empty, Modal, Select, Spin, Tag, Toast } from '@douyinfe/semi-ui';
 import { FieldType } from '@lark-base-open/js-sdk';
 import type {
   FieldMetaLite,
@@ -8,6 +8,7 @@ import type {
   FilterItem,
   LinkRule,
   RecordRow,
+  RelatedPickRule,
   UserFieldRule,
 } from '../../types';
 import { uid, visibleFieldIds } from '../../utils/configOps';
@@ -35,10 +36,12 @@ import {
   deleteRecord,
   extractLinkIds,
   getRecordsByIds,
+  listLinkCandidates,
   listRecords,
   listUserCandidates,
   updateRecord,
   userFieldIdsOf,
+  type LinkCandidate,
   type UserCandidate,
 } from '../../services/recordService';
 import {
@@ -84,6 +87,8 @@ interface MainRowState {
   values: Record<string, FormValue>;
   /** 合同/客户带出的原始单元格值（只读，提交时以系统带出值为准） */
   auto: Record<string, unknown>;
+  /** 用户手动改选的值（优先于自动带出，如客户地址 / 联系人） */
+  overrides?: Record<string, FormValue>;
   /** 两级来源记录原始值（供子表按来源取数） */
   sourceData: DocSourceData | null;
   /** 是否按映射实时重算子表值：编辑态载入的历史值保持原样，改合同后才重新带出 */
@@ -110,11 +115,22 @@ interface DraftRecord {
 /** 新建草稿弹窗的上下文 */
 interface DraftFormState {
   rowKey: string;
-  subTableId: string;
-  subKey: string;
+  /** 子表 id；主表字段为空 */
+  subTableId?: string;
+  /** 子表行 key；主表字段为空 */
+  subKey?: string;
   /** 当前关联字段（联系人 / 地址） */
   field: FieldMetaLite;
-  rule: LinkRule;
+  /** 级联关联规则（子表） */
+  rule?: LinkRule;
+  /** 关联记录取值规则（客户档案反向关联字段） */
+  pick?: { rule: RelatedPickRule; valueKind: 'link' | 'text' };
+  /** 候选记录所在数据表 id */
+  targetTableId: string;
+  /** 新建回写客户的关联字段 id */
+  backLinkFieldId?: string;
+  /** 客户记录 id（预置关联） */
+  customerRecordId: string;
   dependencyIds: string[];
 }
 
@@ -288,9 +304,15 @@ async function fetchSubRecords(
 function referencedDraftIds(
   rows: MainRowState[],
   drafts: Record<string, DraftRecord>,
+  extraRefs: string[] = [],
 ): Set<string> {
   const refs = new Set<string>();
-  rows.forEach((row) =>
+  rows.forEach((row) => {
+    Object.values(row.overrides ?? {}).forEach((v) => {
+      (Array.isArray(v) ? v : [v]).forEach((x) => {
+        if (typeof x === 'string' && drafts[x]) refs.add(x);
+      });
+    });
     Object.values(row.subs).forEach((list) =>
       list.forEach((sub) => {
         [sub.values, sub.overrides, sub.preset].forEach((obj) => {
@@ -301,8 +323,12 @@ function referencedDraftIds(
           });
         });
       }),
-    ),
-  );
+    );
+  });
+  // 文本字段选择「新建」时，值保存的是姓名而不是临时 id，需按引用关系补入
+  extraRefs.forEach((id) => {
+    if (drafts[id]) refs.add(id);
+  });
   return refs;
 }
 
@@ -357,6 +383,11 @@ export function DocForm({
   const [draftOptions, setDraftOptions] = useState<Record<string, SelectOptionLite[]>>({});
   const [draftUsers, setDraftUsers] = useState<Record<string, UserCandidate[]>>({});
   const [draftLoading, setDraftLoading] = useState(false);
+  /** 客户档案反向关联字段中的候选记录（按 表 + 记录 id 集合 缓存） */
+  const [pickCandidates, setPickCandidates] = useState<Record<string, LinkCandidate[]>>({});
+  const pickRequested = useRef<Set<string>>(new Set());
+  /** 文本字段选择「新建联系人」后引用的草稿：提交时确保落库 */
+  const textDraftRefs = useRef<Record<string, string>>({});
 
   const fieldMap = useMemo(() => new Map(fields.map((f) => [f.id, f])), [fields]);
   const cfgMap = useMemo(() => new Map(config.fields.map((c) => [c.fieldId, c])), [config.fields]);
@@ -369,6 +400,13 @@ export function DocForm({
   const userRules = useMemo<UserFieldRule[]>(() => doc?.userRules ?? [], [doc?.userRules]);
   const userRuleOf = (tableId: string | undefined, fieldId: string): UserFieldRule | undefined =>
     tableId ? userRules.find((r) => r.tableId === tableId && r.fieldId === fieldId) : undefined;
+  /** 关联记录取值规则（客户档案反向关联的地址 / 联系人） */
+  const pickRules = useMemo<RelatedPickRule[]>(
+    () => doc?.relatedPickRules ?? [],
+    [doc?.relatedPickRules],
+  );
+  const pickRuleOf = (tableId: string | undefined, fieldId: string): RelatedPickRule | undefined =>
+    tableId ? pickRules.find((r) => r.tableId === tableId && r.fieldId === fieldId) : undefined;
 
   /** 展示分组内的字段 id（用于区分「仅带出」的额外字段） */
   const groupFieldIds = useMemo(() => {
@@ -400,11 +438,18 @@ export function DocForm({
       seen.add(it.to);
       ids.push(it.to);
     });
+    // 配置了「关联记录取值」的主表字段即使未加入分组，也要出现在表单中
+    pickRules.forEach((r) => {
+      if (r.tableId !== config.tableId || seen.has(r.fieldId)) return;
+      if (cfgMap.get(r.fieldId)?.visible === false) return;
+      seen.add(r.fieldId);
+      ids.push(r.fieldId);
+    });
     return ids
       .filter((id) => id !== doc?.contractFieldId)
       .map((id) => fieldMap.get(id))
       .filter((f): f is FieldMetaLite => !!f && !f.unsupported && isEditableType(f.type));
-  }, [config, cfgMap, fieldMap, doc?.contractFieldId, doc?.main]);
+  }, [config, cfgMap, fieldMap, doc?.contractFieldId, doc?.main, pickRules]);
 
   /** 每张子表的可填字段 */
   const subTargetMap = useMemo(() => {
@@ -603,6 +648,9 @@ export function DocForm({
     if (!open || !meta) return;
     setMissing({});
     setDrafts({});
+    textDraftRefs.current = {};
+    pickRequested.current.clear();
+    setPickCandidates({});
     setDraftForm(null);
     setRemovedSubs([]);
 
@@ -644,6 +692,31 @@ export function DocForm({
     setSubsLoading(false);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, meta, mode, record?.recordId]);
+
+  // 读取客户档案反向关联的候选记录：同一候选集合只请求一次
+  useEffect(() => {
+    if (!open) return;
+    const pending: Array<{ key: string; tableId: string; ids: string[] }> = [];
+    rows.forEach((row) => {
+      pickRules.forEach((rule) => {
+        const ids = extractLinkIds(row.sourceData?.hop2?.[rule.sourceFieldId]).filter(
+          (id) => !!id && !id.startsWith(TEMP_PREFIX),
+        );
+        if (!ids.length) return;
+        const key = `${rule.sourceTableId}:${Array.from(new Set(ids)).sort().join(',')}`;
+        if (pickCandidates[key] || pickRequested.current.has(key)) return;
+        pickRequested.current.add(key);
+        pending.push({ key, tableId: rule.sourceTableId, ids });
+      });
+    });
+    pending.forEach(({ key, tableId, ids }) => {
+      listLinkCandidates(tableId, { recordIds: ids })
+        .then((list) => setPickCandidates((prev) => ({ ...prev, [key]: list })))
+        .catch(() => {
+          pickRequested.current.delete(key);
+        });
+    });
+  }, [open, rows, pickRules, pickCandidates]);
 
   if (!open) return null;
 
@@ -699,8 +772,41 @@ export function DocForm({
       }),
     );
 
-  const mainValueOf = (row: MainRowState, field: FieldMetaLite): FormValue =>
-    row.auto[field.id] !== undefined ? toFormValue(row.auto[field.id], field) : row.values[field.id];
+  const mainValueOf = (row: MainRowState, field: FieldMetaLite): FormValue => {
+    const override = row.overrides?.[field.id];
+    if (override !== undefined) return override;
+    return row.auto[field.id] !== undefined
+      ? toFormValue(row.auto[field.id], field)
+      : row.values[field.id];
+  };
+
+  /** 写入/清除主表字段的手动改选值：undefined 表示恢复自动带出 */
+  const setMainOverride = (rowKey: string, fieldId: string, value: FormValue | undefined) => {
+    setRows((prev) =>
+      prev.map((r) => {
+        if (r.key !== rowKey) return r;
+        const overrides = { ...(r.overrides ?? {}) };
+        if (value === undefined) delete overrides[fieldId];
+        else overrides[fieldId] = value;
+        return { ...r, overrides };
+      }),
+    );
+  };
+
+  /** 客户档案反向关联字段里保存的候选记录 id（地址 / 联系人） */
+  const pickIdsOf = (row: MainRowState, rule: RelatedPickRule): string[] =>
+    extractLinkIds(row.sourceData?.hop2?.[rule.sourceFieldId]).filter(
+      (id) => !!id && !id.startsWith(TEMP_PREFIX),
+    );
+
+  const pickKeyOf = (tableId: string, ids: string[]): string =>
+    `${tableId}:${Array.from(new Set(ids)).sort().join(',')}`;
+
+  const pickCandidatesOf = (row: MainRowState, rule: RelatedPickRule): LinkCandidate[] => {
+    const ids = pickIdsOf(row, rule);
+    if (!ids.length) return [];
+    return pickCandidates[pickKeyOf(rule.sourceTableId, ids)] ?? [];
+  };
 
   /** 引用类来源（关联、人员）、目标非引用类时取展示文本（关联值是 { text, recordIds }，人员值是人员对象数组） */
   const sourceValueFor = (
@@ -906,6 +1012,8 @@ export function DocForm({
       subKey: sub.key,
       field,
       rule,
+      targetTableId: field.linkTableId,
+      customerRecordId: dependencyIds[0],
       dependencyIds,
     });
     setDraftFields([]);
@@ -944,21 +1052,96 @@ export function DocForm({
     }
   };
 
-  /** 确认新建：只生成草稿，提交单据时再写入目标表 */
-  const confirmDraft = () => {
-    if (!draftForm) return;
-    const { rule, field, dependencyIds, rowKey, subTableId, subKey } = draftForm;
-    const create = rule.create;
-    if (!create || !field.linkTableId) return;
-
-    const sm = meta?.subMetas.find((m) => m.tableId === subTableId);
-    const depField = sm?.fields.find((f) => f.id === rule.dependsOn);
-    if (!depField?.linkTableId) {
-      Toast.error('无法确定客户表，请检查客户名称字段配置');
+  /** 打开「关联记录取值」的新建弹窗：地址写入客户地址表、联系人写入客户联系人表 */
+  const openPickDraftForm = async (
+    row: MainRowState,
+    subTableId: string | undefined,
+    subKey: string | undefined,
+    field: FieldMetaLite,
+    rule: RelatedPickRule,
+    valueKind: 'link' | 'text',
+  ) => {
+    const customerRecordId = row.sourceData?.hop2RecordId ?? '';
+    if (!customerRecordId) {
+      Toast.warning('请先选择合同并带出客户，再新建记录');
+      return;
+    }
+    if (!rule.backLinkFieldId) {
+      Toast.warning('尚未配置新建记录的客户回写字段，请在配置页补充');
+      return;
+    }
+    if (!(rule.createFieldIds ?? []).length) {
+      Toast.warning('尚未配置新建记录的填写字段，请在配置页勾选');
       return;
     }
 
+    setDraftForm({
+      rowKey: row.key,
+      subTableId,
+      subKey,
+      field,
+      pick: { rule, valueKind },
+      targetTableId: rule.sourceTableId,
+      backLinkFieldId: rule.backLinkFieldId,
+      customerRecordId,
+      dependencyIds: [customerRecordId],
+    });
+    setDraftFields([]);
+    setDraftValues({});
+    setDraftOptions({});
+    setDraftUsers({});
+    setDraftLoading(true);
+    try {
+      const all = await listFieldsCached(rule.sourceTableId);
+      const fields = (rule.createFieldIds ?? [])
+        .map((id) => all.find((f) => f.id === id))
+        .filter(
+          (f): f is FieldMetaLite =>
+            !!f &&
+            !f.unsupported &&
+            isEditableType(f.type) &&
+            f.id !== rule.backLinkFieldId,
+        );
+      setDraftFields(fields);
+      const opts: Record<string, SelectOptionLite[]> = {};
+      const usrs: Record<string, UserCandidate[]> = {};
+      await Promise.all(
+        fields.map(async (f) => {
+          if (f.type === FT.SingleSelect || f.type === FT.MultiSelect) {
+            opts[f.id] = await listSelectOptions(rule.sourceTableId, f.id).catch(() => []);
+          } else if (f.type === FT.User) {
+            usrs[f.id] = await listUserCandidates(rule.sourceTableId, f.id).catch(() => []);
+          }
+        }),
+      );
+      setDraftOptions(opts);
+      setDraftUsers(usrs);
+    } catch (e) {
+      Toast.error(`读取新建字段失败：${errMsg(e)}`);
+      setDraftForm(null);
+    } finally {
+      setDraftLoading(false);
+    }
+  };
+
+  /** 确认新建：只生成草稿，提交单据时再写入目标表 */
+  const confirmDraft = () => {
+    if (!draftForm) return;
+    const {
+      pick,
+      rule,
+      field,
+      dependencyIds,
+      rowKey,
+      subTableId,
+      subKey,
+      targetTableId,
+      backLinkFieldId,
+      customerRecordId,
+    } = draftForm;
+
     const labelField =
+      draftFields.find((f) => f.isPrimary) ??
       draftFields.find((f) => isTextType(f.type)) ??
       draftFields.find((f) => !isLinkType(f.type)) ??
       draftFields[0];
@@ -968,11 +1151,28 @@ export function DocForm({
     }
 
     const payload: Record<string, unknown> = {};
-    // 依赖记录写入候选表的关联字段，保证关系保留
-    (create.preset ?? []).forEach((p) => {
-      const built = buildFieldValue(FT.DuplexLink, dependencyIds, depField.linkTableId);
-      if (built !== undefined) payload[p.to] = built;
-    });
+    if (pick) {
+      // 关联记录取值：新建记录直接回写当前客户
+      if (backLinkFieldId && customerRecordId) {
+        const built = buildFieldValue(FT.DuplexLink, [customerRecordId], meta?.customerTableId);
+        if (built !== undefined) payload[backLinkFieldId] = built;
+      }
+    } else {
+      const create = rule?.create;
+      if (!create || !field.linkTableId) return;
+      const sm = meta?.subMetas.find((m) => m.tableId === subTableId);
+      const depField = sm?.fields.find((f) => f.id === rule?.dependsOn);
+      if (!depField?.linkTableId) {
+        Toast.error('无法确定客户表，请检查客户名称字段配置');
+        return;
+      }
+      // 依赖记录写入候选表的关联字段，保证关系保留
+      (create.preset ?? []).forEach((p) => {
+        const built = buildFieldValue(FT.DuplexLink, dependencyIds, depField.linkTableId);
+        if (built !== undefined) payload[p.to] = built;
+      });
+    }
+
     draftFields.forEach((f) => {
       const built = buildFieldValue(
         f.type,
@@ -991,18 +1191,52 @@ export function DocForm({
           draftUsers[labelField.id] ?? [],
         )
       : '';
+    const draftLabel = label || '未命名记录';
     setDrafts((prev) => ({
       ...prev,
       [tempId]: {
         tempId,
-        tableId: field.linkTableId as string,
+        tableId: targetTableId,
         payload,
-        label: label || '未命名记录',
+        label: draftLabel,
         dependencyIds,
       },
     }));
-    setSubOverride(rowKey, subTableId, subKey, field.id, [tempId]);
+
+    const refKey = `${rowKey}:${subTableId ?? 'main'}:${subKey ?? ''}:${field.id}`;
+    if (pick?.valueKind === 'text') {
+      // 文本字段保存姓名；草稿 id 单独记录，提交时确保新建记录落库
+      textDraftRefs.current[refKey] = tempId;
+      if (subTableId && subKey) {
+        setSubOverride(rowKey, subTableId, subKey, field.id, draftLabel);
+      } else {
+        setMainOverride(rowKey, field.id, draftLabel);
+      }
+    } else if (subTableId && subKey) {
+      delete textDraftRefs.current[refKey];
+      setSubOverride(rowKey, subTableId, subKey, field.id, [tempId]);
+    } else {
+      delete textDraftRefs.current[refKey];
+      setMainOverride(rowKey, field.id, [tempId]);
+    }
     setDraftForm(null);
+  };
+
+  /** 写入关联记录取值：文本字段存姓名、关联字段存记录 id；手动改选后清除新建草稿引用 */
+  const setPickValue = (
+    rowKey: string,
+    subTableId: string | undefined,
+    subKey: string | undefined,
+    field: FieldMetaLite,
+    value: FormValue | undefined,
+  ) => {
+    const refKey = `${rowKey}:${subTableId ?? 'main'}:${subKey ?? ''}:${field.id}`;
+    delete textDraftRefs.current[refKey];
+    if (subTableId && subKey) {
+      setSubOverride(rowKey, subTableId, subKey, field.id, value);
+    } else {
+      setMainOverride(rowKey, field.id, value);
+    }
   };
 
   /** 多值来源中的单个值 → 子表单选目标字段可用值 */
@@ -1042,8 +1276,47 @@ export function DocForm({
     return out;
   };
 
+  /** 合同 / 客户变化：清理该行所有「关联记录取值」的手动选择与新建草稿引用 */
+  const clearPickOverrides = (rowKey: string) => {
+    Object.keys(textDraftRefs.current).forEach((k) => {
+      if (k.startsWith(`${rowKey}:`)) delete textDraftRefs.current[k];
+    });
+    setRows((prev) =>
+      prev.map((r) => {
+        if (r.key !== rowKey) return r;
+        const overrides = { ...(r.overrides ?? {}) };
+        const values = { ...r.values };
+        pickRules
+          .filter((x) => x.tableId === config.tableId)
+          .forEach((x) => {
+            delete overrides[x.fieldId];
+            delete values[x.fieldId];
+          });
+        const subs = Object.fromEntries(
+          Object.entries(r.subs).map(([tableId, list]) => [
+            tableId,
+            list.map((s) => {
+              const subOverrides = { ...(s.overrides ?? {}) };
+              const subValues = { ...s.values };
+              pickRules
+                .filter((x) => x.tableId === tableId)
+                .forEach((x) => {
+                  delete subOverrides[x.fieldId];
+                  delete subValues[x.fieldId];
+                });
+              return { ...s, overrides: subOverrides, values: subValues };
+            }),
+          ]),
+        );
+        return { ...r, overrides, values, subs };
+      }),
+    );
+  };
+
   /** E1：选择合同后按配置带出主表字段，并按多值拆分生成子表行 */
   const handleContractChange = async (rowKey: string, contractId: string) => {
+    // 换合同后客户随之变化：先清掉上一客户地址 / 联系人的手动选择
+    clearPickOverrides(rowKey);
     patchRow(rowKey, { contractId, loading: !!contractId, fillError: '' });
     if (!contractId || !meta) {
       patchRow(rowKey, {
@@ -1095,7 +1368,7 @@ export function DocForm({
     try {
       // 表单内新建的关联记录（草稿）在保存时统一落库，并把临时 id 换成真实 id
       const tempMap = new Map<string, string>();
-      for (const tempId of referencedDraftIds(rows, drafts)) {
+      for (const tempId of referencedDraftIds(rows, drafts, Object.values(textDraftRefs.current))) {
         const draft = drafts[tempId];
         const realId = await addRecord(draft.tableId, draft.payload);
         tempMap.set(tempId, realId);
@@ -1107,7 +1380,11 @@ export function DocForm({
         if (cfgMap.get(f.id)?.readonly === true && row.auto[f.id] === undefined) return;
         const built = buildFieldValue(
           f.type,
-          optionIdValue(mainValueOf(row, f), f, optionsOf(config.tableId, f)),
+          optionIdValue(
+            resolveTempIds(mainValueOf(row, f), tempMap),
+            f,
+            optionsOf(config.tableId, f),
+          ),
           f.linkTableId,
         );
         if (built !== undefined) mainPayload[f.id] = built;
@@ -1222,7 +1499,11 @@ export function DocForm({
     const tempMap = new Map<string, string>();
 
     /** 收集仍被子表行引用的草稿（用户新建后又清除的不落库） */
-    const referencedDrafts = referencedDraftIds(rows, drafts);
+    const referencedDrafts = referencedDraftIds(
+      rows,
+      drafts,
+      Object.values(textDraftRefs.current),
+    );
 
     try {
       // 先建草稿关联记录：关系预置（所属客户）随创建一起写入
@@ -1241,7 +1522,11 @@ export function DocForm({
           if (cfgMap.get(f.id)?.readonly === true && row.auto[f.id] === undefined) return;
           const built = buildFieldValue(
             f.type,
-            optionIdValue(mainValueOf(row, f), f, optionsOf(config.tableId, f)),
+            optionIdValue(
+              resolveTempIds(mainValueOf(row, f), tempMap),
+              f,
+              optionsOf(config.tableId, f),
+            ),
             f.linkTableId,
           );
           if (built !== undefined) mainPayload[f.id] = built;
@@ -1325,6 +1610,11 @@ export function DocForm({
     const list = rows.find((r) => r.key === rowKey)?.subs[tableId] ?? [];
     // 新增单据要求每张子表至少保留一条；编辑态允许清空该子表的所有行
     if (!editing && list.length <= 1) return;
+    // 该行若引用「新建联系人」草稿，删行后不再需要落库
+    const prefix = `${rowKey}:${tableId}:${subKey}:`;
+    Object.keys(textDraftRefs.current).forEach((k) => {
+      if (k.startsWith(prefix)) delete textDraftRefs.current[k];
+    });
     const target = list.find((s) => s.key === subKey);
     // 已存在于数据表的行：记下来，保存时统一删除
     if (target?.recordId) {
@@ -1336,6 +1626,129 @@ export function DocForm({
           ? { ...r, subs: { ...r.subs, [tableId]: list.filter((s) => s.key !== subKey) } }
           : r,
       ),
+    );
+  };
+
+  /** 「关联记录取值」编辑器：关联字段存记录 id，文本字段存选中记录名称 */
+  const renderPickControl = (
+    row: MainRowState,
+    subTableId: string | undefined,
+    subKey: string | undefined,
+    field: FieldMetaLite,
+    value: FormValue | undefined,
+    auto: boolean,
+    manual: boolean,
+    src: DocSource | undefined,
+  ) => {
+    const tableId = subTableId ?? (config.tableId as string);
+    const rule = pickRuleOf(tableId, field.id);
+    if (!rule) return null;
+    const candidates = pickCandidatesOf(row, rule);
+    const customerId = row.sourceData?.hop2RecordId ?? '';
+    const isLinkField = isLinkType(field.type) && !!field.linkTableId;
+    const canCreate =
+      !!rule.allowCreate && !!rule.backLinkFieldId && !!(rule.createFieldIds ?? []).length;
+    const onCreate = canCreate
+      ? () => void openPickDraftForm(row, subTableId, subKey, field, rule, isLinkField ? 'link' : 'text')
+      : undefined;
+    const setValue = (v: FormValue | undefined) =>
+      setPickValue(row.key, subTableId, subKey, field, v);
+
+    const text = typeof value === 'string' ? value : '';
+    const matched = candidates.find((c) => c.name === text);
+    const textValue = matched?.id ?? (text ? `__text__:${text}` : undefined);
+    const refKey = `${row.key}:${subTableId ?? 'main'}:${subKey ?? ''}:${field.id}`;
+    const pending = !!textDraftRefs.current[refKey];
+    const textOptions = [
+      ...candidates.map((c) => ({
+        label: `${c.name || '未命名记录'}${c.hint ? ` · ${c.hint}` : ''}`,
+        value: c.id,
+      })),
+      ...(text && !matched
+        ? [{ label: `${text}${pending ? '（新建，待保存）' : ''}`, value: `__text__:${text}` }]
+        : []),
+    ];
+
+    return (
+      <div className="sub-link-cell">
+        {isLinkField ? (
+          <LinkFieldSelect
+            single
+            tableId={field.linkTableId as string}
+            recordIds={candidates.map((c) => c.id)}
+            value={Array.isArray(value) ? value.map(String) : []}
+            disabled={!customerId}
+            onChange={(ids) => setValue(ids)}
+            drafts={draftOptionsOf(field.linkTableId as string, customerId ? [customerId] : [])}
+            onCreate={onCreate}
+            createText={`新建${field.name}`}
+            createDisabled={!customerId || saving}
+          />
+        ) : (
+          <>
+            <Select
+              showClear
+              filter
+              style={{ width: '100%' }}
+              disabled={!customerId}
+              placeholder={customerId ? `请选择${field.name}` : '请先选择合同'}
+              value={textValue}
+              optionList={textOptions}
+              onChange={(v) => {
+                const next = typeof v === 'string' ? v : '';
+                if (!next) {
+                  setValue(undefined);
+                  return;
+                }
+                if (next.startsWith('__text__:')) {
+                  setValue(next.slice('__text__:'.length));
+                  return;
+                }
+                const hit = candidates.find((c) => c.id === next);
+                setValue(hit?.name ?? '');
+              }}
+            />
+            {onCreate ? (
+              <div className="link-create-row">
+                <Button
+                  theme="borderless"
+                  size="small"
+                  disabled={!customerId || saving}
+                  onClick={onCreate}
+                >
+                  + 新建{field.name}
+                </Button>
+              </div>
+            ) : null}
+          </>
+        )}
+
+        {manual ? (
+          <div className="sub-link-status">
+            <Tag size="small" color="orange">
+              已手动指定
+            </Tag>
+            <Button
+              theme="borderless"
+              size="small"
+              disabled={saving}
+              onClick={() => setValue(undefined)}
+            >
+              恢复自动带出
+            </Button>
+          </div>
+        ) : auto ? (
+          <div className="sub-link-status">
+            <Tag size="small" color="green">
+              {sourceTag(src ?? 'main')}
+            </Tag>
+          </div>
+        ) : !customerId ? (
+          <span className="cfg-hint">请先选择合同并带出客户</span>
+        ) : !candidates.length ? (
+          <span className="cfg-hint">该客户暂无可选{field.name}，可新建</span>
+        ) : null}
+      </div>
     );
   };
 
@@ -1390,6 +1803,23 @@ export function DocForm({
                       const manual = sub.overrides?.[field.id] !== undefined;
                       const rule = ruleOf(sm.tableId, field.id);
                       const depIds = rule ? dependencyIdsOf(row, sub, rule) : [];
+                      const pickRule = pickRuleOf(sm.tableId, field.id);
+                      if (pickRule) {
+                        return (
+                          <td key={field.id} className={isMissing ? 'missing' : undefined}>
+                            {renderPickControl(
+                              row,
+                              sm.tableId,
+                              sub.key,
+                              field,
+                              value,
+                              auto,
+                              manual,
+                              resolved?.src,
+                            )}
+                          </td>
+                        );
+                      }
                       // 关联字段即使自动带出也要可编辑：改选后写入手动值，可一键恢复自动带出
                       if (isLinkField) {
                         return (
@@ -1632,18 +2062,22 @@ export function DocForm({
                       const readonly = cfg?.readonly === true;
                       // 「仅带出」字段在编辑态同样只展示历史值，不允许改动
                       const onlyFill = !groupFieldIds.has(field.id);
-                      const locked = auto || readonly || (editing && onlyFill);
+                      const pickRule = pickRuleOf(config.tableId, field.id);
+                      const manual = row.overrides?.[field.id] !== undefined;
+                      // 配置了关联记录取值规则的字段，自动带出后仍可改选
+                      const locked = readonly || (!pickRule && (auto || (editing && onlyFill)));
                       const isMissing = !!missing[`${row.key}:${field.id}`];
                       const required = config.fields.some(
                         (c) => c.fieldId === field.id && c.required,
                       );
                       const userRule = userRuleOf(config.tableId, field.id);
+                      const mainResolved = mainPairs.find((p) => p.to.id === field.id);
                       return (
                         <div className={`form-item${isMissing ? ' missing' : ''}`} key={field.id}>
                           <label className="form-label">
                             {fieldLabel(field, cfg)}
                             {required ? <i className="field-required">*</i> : null}
-                            {onlyFill ? (
+                            {onlyFill && !pickRule ? (
                               <Tag size="small" color="blue">
                                 仅带出
                               </Tag>
@@ -1665,6 +2099,17 @@ export function DocForm({
                                 {auto ? '自动带出' : '只读'}
                               </Tag>
                             </div>
+                          ) : pickRule ? (
+                            renderPickControl(
+                              row,
+                              undefined,
+                              undefined,
+                              field,
+                              mainValueOf(row, field),
+                              auto,
+                              manual,
+                              mainResolved?.src,
+                            )
                           ) : (
                             <FieldEditor
                               field={field}

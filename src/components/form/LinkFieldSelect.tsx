@@ -15,6 +15,8 @@ interface Props {
   searchFieldIds?: string[];
   /** 级联筛选条件：由本行依赖字段决定候选范围 */
   filterItems?: FilterItem[];
+  /** 固定候选记录 id（如客户档案反向关联的地址/联系人）；提供后不再远程搜索 */
+  recordIds?: string[];
   /** 草稿记录（提交时才落库）：作为可选项展示，值为临时 id */
   drafts?: Array<{ value: string; label: string }>;
   /** 提供后在下方展示「新建」入口 */
@@ -46,6 +48,7 @@ export function LinkFieldSelect({
   single,
   searchFieldIds,
   filterItems,
+  recordIds,
   drafts,
   onCreate,
   createText = '新建',
@@ -81,14 +84,20 @@ export function LinkFieldSelect({
 
   const searchKey = (searchFieldIds ?? []).join(',');
   const filterKey = JSON.stringify(filterItems ?? []);
+  const recordKey = (recordIds ?? []).join(',');
+  /** 固定候选模式：只展示传入的记录，不发起远程搜索 */
+  const fixed = recordIds !== undefined;
 
-  // 打开表单 / 级联条件变化：重新拉候选
+  // 打开表单 / 级联条件变化 / 固定候选变化：重新拉候选
   useEffect(() => {
     if (!tableId) return;
     let active = true;
     const mySeq = ++seq.current;
     setLoading(true);
-    listLinkCandidates(tableId, { limit: OPTION_LIMIT, searchFieldIds, filterItems })
+    const request = fixed
+      ? listLinkCandidates(tableId, { recordIds: recordIds ?? [], searchFieldIds })
+      : listLinkCandidates(tableId, { limit: OPTION_LIMIT, searchFieldIds, filterItems });
+    request
       .then((list) => {
         if (active && alive.current && mySeq === seq.current) updateCandidates(list);
       })
@@ -101,7 +110,7 @@ export function LinkFieldSelect({
     };
     // searchFieldIds / filterItems 用字符串化后的 key 作为依赖
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [tableId, searchKey, filterKey]);
+  }, [tableId, searchKey, filterKey, recordKey, fixed]);
 
   // 已选记录标题回显：值来源可能是编辑态、草稿或前一次打开的表单
   const selectedKey = value.join(',');
@@ -170,7 +179,7 @@ export function LinkFieldSelect({
     <div className="link-select-wrap">
       <Select
         multiple={!single}
-        remote
+        remote={!fixed}
         filter
         showClear
         maxTagCount={single ? undefined : 4}
@@ -178,9 +187,9 @@ export function LinkFieldSelect({
         disabled={disabled}
         loading={loading}
         value={single ? value[0] ?? '' : value}
-        placeholder="搜索并选择关联记录"
+        placeholder={fixed ? '请选择' : '搜索并选择关联记录'}
         optionList={options}
-        onSearch={handleSearch}
+        onSearch={fixed ? undefined : handleSearch}
         onChange={(v) => {
           if (single) onChange(v === undefined || v === null || v === '' ? [] : [String(v)]);
           else onChange(Array.isArray(v) ? v.map(String) : []);

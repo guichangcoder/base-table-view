@@ -257,6 +257,8 @@ export interface DocSourceData {
   hop2Error?: string;
   /** 是否取到合同关联的客户记录 */
   hasHop2: boolean;
+  /** 客户记录 id：客户档案反向关联地址 / 联系人、以及新建记录回写关联时使用 */
+  hop2RecordId?: string;
 }
 
 /**
@@ -299,6 +301,7 @@ export async function fetchDocFillData(
       hop2: customer.fields,
       hop2Display: customer.display,
       hop2Count: customerIds.length,
+      hop2RecordId: customerIds[0],
       hasHop2: true,
     };
   } catch (e) {

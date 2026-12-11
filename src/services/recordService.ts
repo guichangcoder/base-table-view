@@ -555,7 +555,8 @@ export async function listLinkCandidates(
       .filter((c) => !!c.id);
 
   const ids = (options.recordIds ?? []).filter(Boolean);
-  if (ids.length) return toCandidates(await getRecordsByIds(tableId, ids));
+  // 显式传入固定候选（即使为空）时只按这些记录取标题，不能退化成“列出全部”
+  if (options.recordIds !== undefined) return toCandidates(await getRecordsByIds(tableId, ids));
 
   const res = await listRecords(tableId, {
     pageSize: Math.min(options.limit ?? LINK_CANDIDATE_LIMIT, MAX_PAGE_SIZE),

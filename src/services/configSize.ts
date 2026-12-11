@@ -15,6 +15,7 @@ import {
   type FieldConfig,
   type GroupConfig,
   type LinkDisplayConfig,
+  type RelatedPickRule,
   type UserFieldRule,
 } from '../types';
 
@@ -205,11 +206,32 @@ function compactUserRule(r: UserFieldRule): UserFieldRule | undefined {
   return out;
 }
 
+/** 关联记录取值规则瘦身：缺少表/字段/来源时整条丢弃 */
+function compactRelatedPickRule(r: RelatedPickRule): RelatedPickRule | undefined {
+  if (!r || !r.tableId || !r.fieldId || !r.sourceFieldId || !r.sourceTableId) return undefined;
+  const out: RelatedPickRule = {
+    tableId: r.tableId,
+    fieldId: r.fieldId,
+    sourceFieldId: r.sourceFieldId,
+    sourceTableId: r.sourceTableId,
+  };
+  if (r.backLinkFieldId) out.backLinkFieldId = r.backLinkFieldId;
+  const fields = Array.from(new Set((r.createFieldIds ?? []).filter(Boolean)));
+  if (fields.length) out.createFieldIds = fields;
+  if (r.allowCreate) out.allowCreate = true;
+  return out;
+}
+
 /** 单据配置瘦身：未启用且没做过任何选择时整个丢弃 */
 function compactDoc(d?: DocConfig): DocConfig | undefined {
   if (!d) return undefined;
   const subs = (d.subs ?? []).map(compactSub).filter((s): s is DocSubConfig => !!s);
-  const hasBody = !!(d.contractFieldId || subs.length || (d.userRules ?? []).length);
+  const hasBody = !!(
+    d.contractFieldId ||
+    subs.length ||
+    (d.userRules ?? []).length ||
+    (d.relatedPickRules ?? []).length
+  );
   if (!d.enabled && !hasBody) return undefined;
   const out: DocConfig = { enabled: !!d.enabled, subs };
   if (d.name && d.name.trim()) out.name = d.name.trim();
@@ -226,6 +248,10 @@ function compactDoc(d?: DocConfig): DocConfig | undefined {
     .map(compactUserRule)
     .filter((r): r is UserFieldRule => !!r);
   if (userRules.length) out.userRules = userRules;
+  const pickRules = (d.relatedPickRules ?? [])
+    .map(compactRelatedPickRule)
+    .filter((r): r is RelatedPickRule => !!r);
+  if (pickRules.length) out.relatedPickRules = pickRules;
   return out;
 }
 
@@ -398,6 +424,27 @@ function hydrateLinkRule(raw: unknown): LinkRule | undefined {
   return out;
 }
 
+/** 读取关联记录取值规则；缺少来源信息时丢弃 */
+function hydrateRelatedPickRule(raw: unknown): RelatedPickRule | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const r = raw as Partial<RelatedPickRule>;
+  const tableId = typeof r.tableId === 'string' ? r.tableId : '';
+  const fieldId = typeof r.fieldId === 'string' ? r.fieldId : '';
+  const sourceFieldId = typeof r.sourceFieldId === 'string' ? r.sourceFieldId : '';
+  const sourceTableId = typeof r.sourceTableId === 'string' ? r.sourceTableId : '';
+  if (!tableId || !fieldId || !sourceFieldId || !sourceTableId) return undefined;
+  const out: RelatedPickRule = { tableId, fieldId, sourceFieldId, sourceTableId };
+  if (typeof r.backLinkFieldId === 'string' && r.backLinkFieldId) {
+    out.backLinkFieldId = r.backLinkFieldId;
+  }
+  const fields = Array.isArray(r.createFieldIds)
+    ? r.createFieldIds.map(String).filter(Boolean)
+    : [];
+  if (fields.length) out.createFieldIds = fields;
+  if (r.allowCreate) out.allowCreate = true;
+  return out;
+}
+
 function hydrateDoc(raw: unknown): DocConfig | undefined {
   if (!raw || typeof raw !== 'object') return undefined;
   const d = raw as Partial<DocConfig> & {
@@ -439,6 +486,13 @@ function hydrateDoc(raw: unknown): DocConfig | undefined {
           userRules: d.userRules
             .map(hydrateUserRule)
             .filter((r): r is UserFieldRule => !!r),
+        }
+      : {}),
+    ...(Array.isArray(d.relatedPickRules) && d.relatedPickRules.length
+      ? {
+          relatedPickRules: d.relatedPickRules
+            .map(hydrateRelatedPickRule)
+            .filter((r): r is RelatedPickRule => !!r),
         }
       : {}),
   };

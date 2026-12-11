@@ -1699,6 +1699,40 @@ p.cfg-hint {
   gap: 4px;
 }
 
+/* 关联记录取值规则配置 */
+.pick-rule-row {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 0;
+  border-bottom: 1px dashed var(--c-border-weak);
+}
+
+.pick-rule-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.pick-rule-table {
+  width: 150px;
+}
+
+.pick-rule-field,
+.pick-rule-source {
+  width: 190px;
+}
+
+.pick-rule-backlink {
+  width: 220px;
+}
+
+.pick-rule-create-fields {
+  min-width: 240px;
+  flex: 1;
+}
+
 .sub-field-row:last-child {
   border-bottom: none;
 }
