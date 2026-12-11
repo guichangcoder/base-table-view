@@ -1236,8 +1236,8 @@ export function DocSection({ config, fields, tables, onChange }: Props) {
             <div className="doc-map-head">
               <h3>关联记录取值（客户档案关联记录）</h3>
               <span className="cfg-hint">
-                为文本 / 关联字段指定候选项：来源为客户档案上的反向关联字段（如客户地址、客户联系人）。
-                文本字段选中后回填名称，关联字段保存记录关联；可配置新建字段，新建记录会自动回写当前客户。
+                字段来源为客户档案关联字段时，系统会自动把多值转为单选选项，并支持无值时新建。
+                此处规则为可选覆盖：可指定来源、回写字段，或收窄新建弹窗可填字段；未配置时使用自动识别与自动回写。
               </span>
             </div>
             {!customerTableId ? (
