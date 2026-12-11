@@ -15,6 +15,7 @@ import { uid, visibleFieldIds } from '../../utils/configOps';
 import { fieldLabel } from '../../utils/validator';
 import {
   buildFieldValue,
+  cellTexts,
   formatCellValue,
   formatDateTime,
   isEmptyValue,
@@ -174,21 +175,14 @@ function errMsg(e: unknown): string {
   return String((e as Error)?.message ?? e);
 }
 
-/** 带出字段的展示文本：靠原始单元格值渲染，选项类字段再按原生选项翻译成名称 */
+/** 带出字段的展示文本：选项类字段先按来源值归一成名称，其它按原始单元格值渲染 */
 function autoText(raw: unknown, field: FieldMetaLite, options: SelectOptionLite[]): string {
-  const optionsText = (): string => {
-    if (field.type !== FT.SingleSelect && field.type !== FT.MultiSelect) return '';
-    if (!options.length) return '';
-    const items = Array.isArray(raw) ? raw : [raw];
-    const names = items
-      .map((item) => {
-        const id = typeof item === 'string' ? item : String((item as any)?.id ?? (item as any)?.text ?? '');
-        return options.find((o) => o.id === id || o.name === id)?.name ?? '';
-      })
-      .filter(Boolean);
-    return names.join('、');
-  };
-  return optionsText() || formatCellValue(raw, field);
+  if (field.type === FT.SingleSelect || field.type === FT.MultiSelect) {
+    // 查找引用 / 多选来源可能是数组或对象，先取文本，再按目标选项 id 翻译成选项名
+    const names = cellTexts(raw).map((t) => options.find((o) => o.id === t)?.name ?? t);
+    if (names.length) return names.join('、');
+  }
+  return formatCellValue(raw, field);
 }
 
 /** 表单值（可能来自主表/来源表）按目标字段渲染成展示文本 */
@@ -229,6 +223,27 @@ function optionIdValue(value: unknown, field: FieldMetaLite, options: SelectOpti
   };
   if (field.type === FT.SingleSelect) return toId(Array.isArray(value) ? value[0] : value);
   return (Array.isArray(value) ? value : [value]).map(toId).filter(Boolean);
+}
+
+/**
+ * 单选 / 多选目标值归一：来源值（查找引用数组 / 对象 / 名称 / id）先归一成文本，
+ * 再按目标选项名称匹配选项 id（其次按 id 匹配）。
+ * unmatched 为目标选项里找不到的名称：调用方不应把这些值当作选项 id 写入。
+ */
+function selectTargetValue(
+  raw: unknown,
+  field: FieldMetaLite,
+  options: SelectOptionLite[],
+): { value: FormValue; unmatched: string[] } {
+  const ids: string[] = [];
+  const unmatched: string[] = [];
+  cellTexts(raw).forEach((text) => {
+    const hit = options.find((o) => o.name === text) ?? options.find((o) => o.id === text);
+    if (hit) ids.push(hit.id);
+    else unmatched.push(text);
+  });
+  if (field.type === FT.MultiSelect) return { value: Array.from(new Set(ids)), unmatched };
+  return { value: ids[0] ?? '', unmatched };
 }
 
 /** 多值来源中的单个值 → 目标单选字段可用值（优先按名称匹配目标选项） */
@@ -526,7 +541,9 @@ export function DocForm({
 
   /**
    * 自动识别「客户档案关联记录」字段：
-   * 来源为客户档案的关联字段，目标为文本（联系人）或同表关联字段（地址）。
+   * 1. 来源为客户档案关联字段，目标为文本（联系人）或同表关联字段（地址）；
+   * 2. 子表上直接指向客户档案子表的双向关联字段（如交接单子表·联系人 → 客户联系人表），
+   *    未配置映射时也按客户档案上的反向关联字段自动取候选。
    * 自动生成的规则默认允许新建，新建字段和回写字段在打开弹窗时自动推导。
    */
   const autoPickRules = useMemo<RelatedPickRule[]>(() => {
@@ -551,8 +568,30 @@ export function DocForm({
     };
     mainPairs.forEach((p) => add(config.tableId, p));
     subResolution.forEach((v, tableId) => v.pairMap.forEach((p) => add(tableId, p)));
+
+    // 子表上指向「客户档案子表」的双向关联字段：未配置映射时按客户档案唯一反向关联字段自动识别
+    const customerReverseLinks = (meta?.customerFields ?? []).filter(
+      (f) => isLinkType(f.type) && !!f.linkTableId,
+    );
+    meta?.subMetas.forEach((sm) => {
+      sm.fields.forEach((f) => {
+        if (!isLinkType(f.type) || !f.linkTableId || f.id === sm.linkFieldId) return;
+        // 已解析出映射的字段按映射处理，避免覆盖管理员意图
+        if (subResolution.get(sm.tableId)?.pairMap.has(f.id)) return;
+        const matched = customerReverseLinks.filter((c) => c.linkTableId === f.linkTableId);
+        // 反向关联字段不唯一时不猜，避免取错来源
+        if (matched.length !== 1) return;
+        out.push({
+          tableId: sm.tableId,
+          fieldId: f.id,
+          sourceFieldId: matched[0].id,
+          sourceTableId: f.linkTableId,
+          allowCreate: true,
+        });
+      });
+    });
     return out;
-  }, [mainPairs, subResolution, config.tableId]);
+  }, [mainPairs, subResolution, config.tableId, meta]);
 
   /** 显式规则覆盖自动识别结果 */
   const allPickRules = useMemo<RelatedPickRule[]>(() => {
@@ -944,6 +983,31 @@ export function DocForm({
 
   const userOptionsOf = (tableId: string | undefined, field: FieldMetaLite): UserCandidate[] =>
     tableId ? users[`${tableId}:${field.id}`] ?? [] : [];
+
+  /**
+   * 主表字段写入值：
+   * - 单选 / 多选目标按「来源文本 → 目标选项 id」归一（查找引用来源是数组/对象，不能直接当 id 写）；
+   * - 来源值全部匹配不到目标选项时返回 undefined，表示本次不写该字段（避免写入非法选项 id 或清空原值）。
+   */
+  const mainWriteValue = (
+    row: MainRowState,
+    field: FieldMetaLite,
+  ): { value: FormValue | undefined; unmatched: string[] } => {
+    const override = row.overrides?.[field.id];
+    if (override !== undefined) return { value: override, unmatched: [] };
+    const raw = row.auto[field.id];
+    if (raw === undefined) return { value: row.values[field.id], unmatched: [] };
+    if (field.type !== FT.SingleSelect && field.type !== FT.MultiSelect) {
+      return { value: toFormValue(raw, field), unmatched: [] };
+    }
+    const { value, unmatched } = selectTargetValue(
+      raw,
+      field,
+      optionsOf(config.tableId, field),
+    );
+    const empty = Array.isArray(value) ? value.length === 0 : value === '';
+    return { value: empty ? undefined : value, unmatched };
+  };
 
   /** 子表字段有效值：用户手动改写优先，其次多值拆分带入，最后映射带出 / 用户输入 */
   const subFieldValue = (
@@ -1486,10 +1550,12 @@ export function DocForm({
       mainDisplay.forEach((f) => {
         // 配置关闭「可编辑」的字段不写回：保持数据表里的原值
         if (cfgMap.get(f.id)?.readonly === true && row.auto[f.id] === undefined) return;
+        const write = mainWriteValue(row, f);
+        if (write.value === undefined) return;
         const built = buildFieldValue(
           f.type,
           optionIdValue(
-            resolveTempIds(mainValueOf(row, f), tempMap),
+            resolveTempIds(write.value, tempMap),
             f,
             optionsOf(config.tableId, f),
           ),
@@ -1628,10 +1694,12 @@ export function DocForm({
         mainDisplay.forEach((f) => {
           // 配置关闭「可编辑」的字段不写回：带出值仍以系统值提交，纯只读字段跳过
           if (cfgMap.get(f.id)?.readonly === true && row.auto[f.id] === undefined) return;
+          const write = mainWriteValue(row, f);
+          if (write.value === undefined) return;
           const built = buildFieldValue(
             f.type,
             optionIdValue(
-              resolveTempIds(mainValueOf(row, f), tempMap),
+              resolveTempIds(write.value, tempMap),
               f,
               optionsOf(config.tableId, f),
             ),
@@ -1785,6 +1853,11 @@ export function DocForm({
             recordIds={candidates.map((c) => c.id)}
             value={Array.isArray(value) ? value.map(String) : []}
             disabled={!customerId}
+            placeholder={
+              customerId && !candidates.length
+                ? `该客户暂无可选${field.name}，可新建`
+                : undefined
+            }
             onChange={(ids) => setValue(ids)}
             drafts={draftOptionsOf(field.linkTableId as string, customerId ? [customerId] : [])}
             onCreate={onCreate}
@@ -2179,6 +2252,17 @@ export function DocForm({
                       );
                       const userRule = userRuleOf(config.tableId, field.id);
                       const mainResolved = mainPairs.find((p) => p.to.id === field.id);
+                      // 单选 / 多选目标：来源值有但目标选项里没有同名选项时不写入，这里给出可见提示（选项未加载完不提示）
+                      const selectUnmatched =
+                        auto &&
+                        (field.type === FT.SingleSelect || field.type === FT.MultiSelect) &&
+                        optionsOf(config.tableId, field).length
+                          ? selectTargetValue(
+                              row.auto[field.id],
+                              field,
+                              optionsOf(config.tableId, field),
+                            ).unmatched
+                          : [];
                       return (
                         <div className={`form-item${isMissing ? ' missing' : ''}`} key={field.id}>
                           <label className="form-label">
@@ -2205,6 +2289,15 @@ export function DocForm({
                               <Tag size="small" color={auto ? 'green' : 'grey'}>
                                 {auto ? '自动带出' : '只读'}
                               </Tag>
+                              {selectUnmatched.length ? (
+                                <span
+                                  title={`目标选项中不存在：${selectUnmatched.join('、')}，提交时不会写入该字段`}
+                                >
+                                  <Tag size="small" color="orange">
+                                    选项未匹配
+                                  </Tag>
+                                </span>
+                              ) : null}
                             </div>
                           ) : pickRule ? (
                             renderPickControl(

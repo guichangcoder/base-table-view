@@ -766,6 +766,8 @@ export function DocSection({ config, fields, tables, onChange }: Props) {
               <span className="cfg-hint">
                 默认按合同字段同名自动带出，可逐项改为指定来源或不带出；
                 已指定来源但未加入展示分组的字段，也会出现在单据表单中按来源带出（只读）。
+                单选 / 多选目标按来源文本匹配目标字段的选项名称（查找引用等多值来源取全部文本，单选取第一个命中项），
+                目标字段没有同名选项时不写入，并在表单该字段上提示「选项未匹配」。
                 目标为关联字段时（如「主表·关联客户」），来源须同样为关联字段（如「合同·关联客户」），保存时写入其关联记录
               </span>
             </div>
@@ -797,7 +799,8 @@ export function DocSection({ config, fields, tables, onChange }: Props) {
           <div className="doc-sub-cfg-list">
             <div className="doc-map-head">
               <h3>子表（可多张）</h3>
-              <span className="cfg-hint">每张子表在新增页按表格录入且至少保留 1 行，字段来源可逐项配置</span>
+              <span className="cfg-hint">每张子表在新增页按表格录入且至少保留 1 行，字段来源可逐项配置；
+                子表上直接指向客户档案子表的双向关联字段（如合同客户的联系人、地址）无需配置来源，自动只展示当前客户的关联记录，可选可新建并回写客户档案</span>
             </div>
             {subs.map((sub, idx) => {
               const subFields = subFieldMap[sub.tableId] ?? [];

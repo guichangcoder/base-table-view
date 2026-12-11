@@ -167,6 +167,25 @@ export function formatCellValue(value: unknown, field?: FieldMetaLite): string {
 }
 
 /**
+ * 单元格值 → 文本列表（统一归一）。
+ * 查找引用 / 多选 / 公式可能返回数组或「对象包数组」结构，这里递归展开成可读文本：
+ * 对象优先取 text → name → value → id；空值/无用对象丢弃。
+ */
+export function cellTexts(value: unknown): string[] {
+  if (value === null || value === undefined) return [];
+  if (Array.isArray(value)) return value.flatMap((v) => cellTexts(v));
+  if (typeof value === 'string') return value.trim() ? [value] : [];
+  if (typeof value === 'number') return Number.isNaN(value) ? [] : [String(value)];
+  if (typeof value === 'boolean') return [];
+  if (isObject(value)) {
+    const inner = value.text ?? value.name ?? value.value ?? value.id;
+    if (inner !== undefined && inner !== value) return cellTexts(inner);
+    return [];
+  }
+  return [];
+}
+
+/**
  * 展示取值：优先取宿主返回的展示文本（人员姓名等），没有时回落到原始单元格值。
  * 仅用于只读展示；写入/编辑仍以 row.fields 里的原始值为准。
  */

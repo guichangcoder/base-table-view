@@ -23,6 +23,8 @@ interface Props {
   onCreate?: () => void;
   createText?: string;
   createDisabled?: boolean;
+  /** 自定义占位文案（如候选为空时提示可新建） */
+  placeholder?: string;
 }
 
 const SEARCH_DEBOUNCE = 300;
@@ -53,6 +55,7 @@ export function LinkFieldSelect({
   onCreate,
   createText = '新建',
   createDisabled,
+  placeholder,
 }: Props) {
   const [candidates, setCandidates] = useState<LinkCandidate[]>([]);
   const [labels, setLabels] = useState<Record<string, string>>({});
@@ -187,7 +190,7 @@ export function LinkFieldSelect({
         disabled={disabled}
         loading={loading}
         value={single ? value[0] ?? '' : value}
-        placeholder={fixed ? '请选择' : '搜索并选择关联记录'}
+        placeholder={placeholder ?? (fixed ? '请选择' : '搜索并选择关联记录')}
         optionList={options}
         onSearch={fixed ? undefined : handleSearch}
         onChange={(v) => {
