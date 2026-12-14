@@ -238,6 +238,8 @@ function compactRelatedPickRule(r: RelatedPickRule): RelatedPickRule | undefined
   const required = Array.from(new Set((r.requiredFieldIds ?? []).filter(Boolean)));
   if (required.length) out.requiredFieldIds = required;
   if (r.allowCreate) out.allowCreate = true;
+  const inherit = (r.inheritFields ?? []).filter((m) => !!m && !!m.to && !!m.from);
+  if (inherit.length) out.inheritFields = inherit.map((m) => ({ to: m.to, from: m.from }));
   return out;
 }
 
@@ -522,6 +524,13 @@ function hydrateRelatedPickRule(raw: unknown): RelatedPickRule | undefined {
     : [];
   if (required.length) out.requiredFieldIds = required;
   if (r.allowCreate) out.allowCreate = true;
+  const inherit = Array.isArray(r.inheritFields)
+    ? r.inheritFields
+        .map((m) => (m && typeof m === 'object' ? (m as { to?: unknown; from?: unknown }) : null))
+        .map((m) => (m ? { to: String(m.to ?? ''), from: String(m.from ?? '') } : null))
+        .filter((m): m is { to: string; from: string } => !!m && !!m.to && !!m.from)
+    : [];
+  if (inherit.length) out.inheritFields = inherit;
   return out;
 }
 

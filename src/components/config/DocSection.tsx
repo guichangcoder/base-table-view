@@ -1754,6 +1754,7 @@ export function DocSection({ config, fields, tables, onChange }: Props) {
                               backLinkFieldId: undefined,
                               createFieldIds: [],
                               requiredFieldIds: [],
+                              inheritFields: [],
                             })
                           }
                         />
@@ -1785,6 +1786,7 @@ export function DocSection({ config, fields, tables, onChange }: Props) {
                               backLinkFieldId: undefined,
                               createFieldIds: [],
                               requiredFieldIds: [],
+                              inheritFields: [],
                             });
                           }}
                         />
@@ -1853,6 +1855,94 @@ export function DocSection({ config, fields, tables, onChange }: Props) {
                               />
                             </>
                           ) : null}
+                        </div>
+                      ) : null}
+                      {isMain && rule.sourceFieldId
+                        ? (() => {
+                            const inherit = rule.inheritFields ?? [];
+                            const fromOptions = targetFields
+                              .filter((f) => !f.unsupported && !f.isButton)
+                              .map((f) => ({ label: f.name, value: f.id }));
+                            const toOptions = fields
+                              .filter(
+                                (f) =>
+                                  !f.unsupported &&
+                                  !f.isButton &&
+                                  isEditableType(f.type) &&
+                                  !isLinkType(f.type),
+                              )
+                              .map((f) => ({ label: f.name, value: f.id }));
+                            const setInherit = (list: Array<{ to: string; from: string }>) =>
+                              updatePickRule(idx, { inheritFields: list });
+                            return (
+                              <div className="pick-rule-line pick-rule-create">
+                                <span className="cfg-hint">选中后带出</span>
+                                <Button
+                                  size="small"
+                                  theme="borderless"
+                                  onClick={() => setInherit([...inherit, { to: '', from: '' }])}
+                                >
+                                  + 添加带出字段
+                                </Button>
+                              </div>
+                            );
+                          })()
+                        : null}
+                      {isMain && rule.sourceFieldId
+                        ? (rule.inheritFields ?? []).map((item, i) => {
+                            const fromOptions = targetFields
+                              .filter((f) => !f.unsupported && !f.isButton)
+                              .map((f) => ({ label: f.name, value: f.id }));
+                            const toOptions = fields
+                              .filter(
+                                (f) =>
+                                  !f.unsupported &&
+                                  !f.isButton &&
+                                  isEditableType(f.type) &&
+                                  !isLinkType(f.type),
+                              )
+                              .map((f) => ({ label: f.name, value: f.id }));
+                            const list = rule.inheritFields ?? [];
+                            const patchRow = (patch: Partial<{ to: string; from: string }>) =>
+                              updatePickRule(idx, {
+                                inheritFields: list.map((m, j) => (j === i ? { ...m, ...patch } : m)),
+                              });
+                            return (
+                              <div className="pick-rule-line" key={`inherit-${idx}-${i}`}>
+                                <Select
+                                  size="small"
+                                  className="pick-rule-backlink"
+                                  value={item.from || undefined}
+                                  placeholder="联系人表字段"
+                                  optionList={fromOptions}
+                                  onChange={(v) => patchRow({ from: String(v ?? '') })}
+                                />
+                                <span className="cfg-hint">→</span>
+                                <Select
+                                  size="small"
+                                  className="pick-rule-backlink"
+                                  value={item.to || undefined}
+                                  placeholder="单据字段"
+                                  optionList={toOptions}
+                                  onChange={(v) => patchRow({ to: String(v ?? '') })}
+                                />
+                                <Button
+                                  size="small"
+                                  theme="borderless"
+                                  type="danger"
+                                  onClick={() =>
+                                    updatePickRule(idx, { inheritFields: list.filter((_, j) => j !== i) })
+                                  }
+                                >
+                                  删除
+                                </Button>
+                              </div>
+                            );
+                          })
+                        : null}
+                      {isMain && rule.sourceFieldId && (rule.inheritFields ?? []).length ? (
+                        <div className="cfg-hint">
+                          选中联系人后自动带出；带出后可在单据上修改，改动将覆盖写回联系人记录
                         </div>
                       ) : null}
                       {!targetId ? (

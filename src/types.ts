@@ -224,6 +224,12 @@ export interface RelatedPickRule {
   requiredFieldIds?: string[];
   /** 是否允许在表单内新建候选记录 */
   allowCreate?: boolean;
+  /**
+   * 选中已有记录后自动带出的字段映射：来源记录字段 from → 单据字段 to。
+   * 带出后可在单据上修改；改动则提交单据时覆盖写回来源记录对应字段。
+   * 仅对主表字段生效（to 为主表字段 id）。
+   */
+  inheritFields?: Array<{ to: string; from: string }>;
 }
 
 /**
