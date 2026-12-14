@@ -4,6 +4,7 @@ import {
   type ButtonDisableRule,
   type ButtonHttpConfig,
   type DocConfig,
+  type DocInferRule,
   type DocMapItem,
   type DocMapping,
   type DocSource,
@@ -235,6 +236,31 @@ function compactRelatedPickRule(r: RelatedPickRule): RelatedPickRule | undefined
   return out;
 }
 
+/** 组合推断规则瘦身：目标、主键来源、规则表三列为必填 */
+function compactInferRule(r: DocInferRule): DocInferRule | undefined {
+  if (!r || !r.tableId || !r.fieldId) return undefined;
+  if (!r.keyFieldId || !r.ruleTableId || !r.ruleKeyFieldId || !r.ruleValueFieldId) return undefined;
+  const out: DocInferRule = {
+    tableId: r.tableId,
+    fieldId: r.fieldId,
+    keySrc: isSource(r.keySrc) ? r.keySrc : 'hop1',
+    keyFieldId: r.keyFieldId,
+    ruleTableId: r.ruleTableId,
+    ruleKeyFieldId: r.ruleKeyFieldId,
+    ruleValueFieldId: r.ruleValueFieldId,
+  };
+  if (r.suffixFieldId) {
+    out.suffixSrc = isSource(r.suffixSrc) ? r.suffixSrc : out.keySrc;
+    out.suffixFieldId = r.suffixFieldId;
+    if (r.suffixTrigger?.trim()) out.suffixTrigger = r.suffixTrigger.trim();
+    if (r.suffixText?.trim()) out.suffixText = r.suffixText.trim();
+  }
+  if (r.ruleVariantFieldId) out.ruleVariantFieldId = r.ruleVariantFieldId;
+  if (r.ruleVariantYes?.trim()) out.ruleVariantYes = r.ruleVariantYes.trim();
+  if (r.missText?.trim()) out.missText = r.missText.trim();
+  return out;
+}
+
 /** 单据配置瘦身：未启用且没做过任何选择时整个丢弃 */
 function compactDoc(d?: DocConfig): DocConfig | undefined {
   if (!d) return undefined;
@@ -243,7 +269,8 @@ function compactDoc(d?: DocConfig): DocConfig | undefined {
     d.contractFieldId ||
     subs.length ||
     (d.userRules ?? []).length ||
-    (d.relatedPickRules ?? []).length
+    (d.relatedPickRules ?? []).length ||
+    (d.inferRules ?? []).length
   );
   if (!d.enabled && !hasBody) return undefined;
   const out: DocConfig = { enabled: !!d.enabled, subs };
@@ -265,6 +292,10 @@ function compactDoc(d?: DocConfig): DocConfig | undefined {
     .map(compactRelatedPickRule)
     .filter((r): r is RelatedPickRule => !!r);
   if (pickRules.length) out.relatedPickRules = pickRules;
+  const inferRules = (d.inferRules ?? [])
+    .map(compactInferRule)
+    .filter((r): r is DocInferRule => !!r);
+  if (inferRules.length) out.inferRules = inferRules;
   return out;
 }
 
@@ -471,6 +502,35 @@ function hydrateRelatedPickRule(raw: unknown): RelatedPickRule | undefined {
   return out;
 }
 
+function hydrateInferRule(raw: unknown): DocInferRule | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const r = raw as Record<string, unknown>;
+  if (!r.tableId || !r.fieldId || !r.keyFieldId) return undefined;
+  if (!r.ruleTableId || !r.ruleKeyFieldId || !r.ruleValueFieldId) return undefined;
+  const str = (v: unknown) => (typeof v === 'string' ? v : '');
+  const out: DocInferRule = {
+    tableId: String(r.tableId),
+    fieldId: String(r.fieldId),
+    keySrc: isSource(r.keySrc) ? r.keySrc : 'hop1',
+    keyFieldId: String(r.keyFieldId),
+    ruleTableId: String(r.ruleTableId),
+    ruleKeyFieldId: String(r.ruleKeyFieldId),
+    ruleValueFieldId: String(r.ruleValueFieldId),
+  };
+  if (typeof r.suffixFieldId === 'string' && r.suffixFieldId) {
+    out.suffixSrc = isSource(r.suffixSrc) ? r.suffixSrc : out.keySrc;
+    out.suffixFieldId = r.suffixFieldId;
+    if (str(r.suffixTrigger)) out.suffixTrigger = str(r.suffixTrigger);
+    if (str(r.suffixText)) out.suffixText = str(r.suffixText);
+  }
+  if (typeof r.ruleVariantFieldId === 'string' && r.ruleVariantFieldId) {
+    out.ruleVariantFieldId = r.ruleVariantFieldId;
+  }
+  if (str(r.ruleVariantYes)) out.ruleVariantYes = str(r.ruleVariantYes);
+  if (str(r.missText)) out.missText = str(r.missText);
+  return out;
+}
+
 function hydrateDoc(raw: unknown): DocConfig | undefined {
   if (!raw || typeof raw !== 'object') return undefined;
   const d = raw as Partial<DocConfig> & {
@@ -519,6 +579,13 @@ function hydrateDoc(raw: unknown): DocConfig | undefined {
           relatedPickRules: d.relatedPickRules
             .map(hydrateRelatedPickRule)
             .filter((r): r is RelatedPickRule => !!r),
+        }
+      : {}),
+    ...(Array.isArray(d.inferRules) && d.inferRules.length
+      ? {
+          inferRules: d.inferRules
+            .map(hydrateInferRule)
+            .filter((r): r is DocInferRule => !!r),
         }
       : {}),
   };

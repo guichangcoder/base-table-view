@@ -4,6 +4,7 @@ import { FieldType } from '@lark-base-open/js-sdk';
 import type {
   FieldMetaLite,
   PluginData,
+  DocInferRule,
   DocSource,
   FilterItem,
   LinkRule,
@@ -62,6 +63,7 @@ import {
 } from '../../services/docService';
 import { FieldEditor } from './FieldEditor';
 import { LinkFieldSelect } from './LinkFieldSelect';
+import { loadInferTable, type InferRuleRow } from '../../services/inferService';
 
 const FT = FieldType as any;
 const COLS = 2;
@@ -885,9 +887,99 @@ export function DocForm({
       }),
     );
 
+  /** 组合推断：规则表 id → (键文本 → 结果/变体)，打开表单时读取一次 */
+  const inferRules = config.doc?.inferRules ?? [];
+  const inferRuleKey = JSON.stringify(inferRules);
+  const [inferTables, setInferTables] = useState<Record<string, Map<string, InferRuleRow>>>({});
+
+  useEffect(() => {
+    if (!open) return;
+    const rules: DocInferRule[] = config.doc?.inferRules ?? [];
+    const tableIds = Array.from(new Set(rules.map((r) => r.ruleTableId).filter(Boolean)));
+    if (!tableIds.length) {
+      setInferTables({});
+      return;
+    }
+    let alive = true;
+    (async () => {
+      const next: Record<string, Map<string, InferRuleRow>> = {};
+      await Promise.all(
+        tableIds.map(async (tableId) => {
+          const rule = rules.find((r) => r.ruleTableId === tableId);
+          if (!rule) return;
+          try {
+            next[tableId] = await loadInferTable(
+              tableId,
+              rule.ruleKeyFieldId,
+              rule.ruleValueFieldId,
+              rule.ruleVariantFieldId,
+            );
+          } catch (e) {
+            console.warn('[DocForm] 推断规则表读取失败:', e);
+            next[tableId] = new Map();
+          }
+        }),
+      );
+      if (alive) setInferTables(next);
+    })();
+    return () => {
+      alive = false;
+    };
+  }, [open, inferRuleKey]);
+
+  const inferRuleOf = (tableId: string | undefined, fieldId: string): DocInferRule | undefined =>
+    inferRules.find((r) => r.tableId === tableId && r.fieldId === fieldId);
+
+  /** 推断来源字段的文本：主表取当前生效值（改选 > 带出 > 手填），合同/客户取来源记录原值 */
+  const inferSourceTexts = (row: MainRowState, src: DocSource, fieldId: string): string[] => {
+    if (src === 'main') {
+      const override = row.overrides?.[fieldId];
+      if (override !== undefined) return cellTexts(override);
+      const optList = options[`${config.tableId}:${fieldId}`] ?? [];
+      const raw = row.auto[fieldId];
+      if (raw !== undefined) {
+        return cellTexts(raw).map((t) => optList.find((o) => o.id === t)?.name ?? t);
+      }
+      return cellTexts(row.values[fieldId]);
+    }
+    const values = src === 'hop1' ? row.sourceData?.hop1 : row.sourceData?.hop2;
+    return cellTexts(values?.[fieldId]);
+  };
+
+  /**
+   * 组合推断值：主键（产品线）查规则表得到基础系列；
+   * 后缀来源（模组）含触发值、且该系列标记为「有开发变体」时追加后缀。
+   * 返回 undefined = 无规则；返回空串 = 主键为空（不写入）。
+   */
+  const inferOf = (row: MainRowState, fieldId: string): string | undefined => {
+    // 编辑已有记录时保留历史值，不按当前合同重算，避免误改历史单据
+    if (editing) return undefined;
+    const rule = inferRuleOf(config.tableId, fieldId);
+    if (!rule) return undefined;
+    const key = inferSourceTexts(row, rule.keySrc, rule.keyFieldId).join('').trim();
+    if (!key) return '';
+    const hit = inferTables[rule.ruleTableId]?.get(key);
+    if (!hit) return rule.missText?.trim() || '待映射';
+    let out = hit.value;
+    if (rule.suffixFieldId && rule.suffixTrigger && rule.suffixText) {
+      const hasTrigger = inferSourceTexts(
+        row,
+        rule.suffixSrc ?? rule.keySrc,
+        rule.suffixFieldId,
+      ).some((t) => t.includes(rule.suffixTrigger as string));
+      const variantYes = rule.ruleVariantYes?.trim() || '有';
+      if (hasTrigger && (!rule.ruleVariantFieldId || hit.variant === variantYes)) {
+        out = `${out}${rule.suffixText}`;
+      }
+    }
+    return out;
+  };
+
   const mainValueOf = (row: MainRowState, field: FieldMetaLite): FormValue => {
     const override = row.overrides?.[field.id];
     if (override !== undefined) return override;
+    const inferred = inferOf(row, field.id);
+    if (inferred) return inferred;
     return row.auto[field.id] !== undefined
       ? toFormValue(row.auto[field.id], field)
       : row.values[field.id];
@@ -1014,6 +1106,16 @@ export function DocForm({
   ): { value: FormValue | undefined; unmatched: string[] } => {
     const override = row.overrides?.[field.id];
     if (override !== undefined) return { value: override, unmatched: [] };
+    // 组合推断值：单选/多选按目标选项名称匹配后写入，其它字段直接写文本
+    const inferred = inferOf(row, field.id);
+    if (inferred) {
+      if (field.type !== FT.SingleSelect && field.type !== FT.MultiSelect) {
+        return { value: inferred, unmatched: [] };
+      }
+      const r = selectTargetValue(inferred, field, optionsOf(config.tableId, field));
+      const empty = Array.isArray(r.value) ? r.value.length === 0 : r.value === '';
+      return { value: empty ? undefined : r.value, unmatched: r.unmatched };
+    }
     const raw = row.auto[field.id];
     if (raw === undefined) return { value: row.values[field.id], unmatched: [] };
     if (field.type !== FT.SingleSelect && field.type !== FT.MultiSelect) {
@@ -1452,6 +1554,13 @@ export function DocForm({
         const overrides = { ...(r.overrides ?? {}) };
         const values = { ...r.values };
         allPickRules
+          .filter((x) => x.tableId === config.tableId)
+          .forEach((x) => {
+            delete overrides[x.fieldId];
+            delete values[x.fieldId];
+          });
+        // 组合推断字段的手动值随合同/客户切换一起清空，回到按新合同重新推断
+        inferRules
           .filter((x) => x.tableId === config.tableId)
           .forEach((x) => {
             delete overrides[x.fieldId];
@@ -2264,9 +2373,13 @@ export function DocForm({
                       // 「仅带出」字段在编辑态同样只展示历史值，不允许改动
                       const onlyFill = !groupFieldIds.has(field.id);
                       const pickRule = pickRuleOf(config.tableId, field.id);
+                      const inferRule = inferRuleOf(config.tableId, field.id);
                       const manual = row.overrides?.[field.id] !== undefined;
-                      // 配置了关联记录取值规则的字段，自动带出后仍可改选
-                      const locked = readonly || (!pickRule && (auto || (editing && onlyFill)));
+                      // 配置了关联记录取值 / 组合推断的字段，自动带出后仍可改选
+                      const locked =
+                        readonly || (!pickRule && !inferRule && (auto || (editing && onlyFill)));
+                      // 组合推断值（产品线 + 模组 → 产品系列）
+                      const inferred = inferRule ? inferOf(row, field.id) : undefined;
                       const isMissing = !!missing[`${row.key}:${field.id}`];
                       const required = config.fields.some(
                         (c) => c.fieldId === field.id && c.required,
@@ -2292,9 +2405,14 @@ export function DocForm({
                           <label className="form-label">
                             {fieldLabel(field, cfg)}
                             {required ? <i className="field-required">*</i> : null}
-                            {onlyFill && !pickRule ? (
+                            {onlyFill && !pickRule && !inferRule ? (
                               <Tag size="small" color="blue">
                                 仅带出
+                              </Tag>
+                            ) : null}
+                            {inferRule && !manual && inferred ? (
+                              <Tag size="small" color="green">
+                                推断
                               </Tag>
                             ) : null}
                           </label>
@@ -2341,6 +2459,35 @@ export function DocForm({
                               manual,
                               mainResolved?.src,
                             )
+                          ) : inferRule ? (
+                            <>
+                              <FieldEditor
+                                field={field}
+                                value={
+                                  manual || editing
+                                    ? row.values[field.id]
+                                    : selectTargetValue(
+                                        inferred ?? '',
+                                        field,
+                                        optionsOf(config.tableId, field),
+                                      ).value
+                                }
+                                onChange={(v) => setMainOverride(row.key, field.id, v)}
+                                options={optionsOf(config.tableId, field)}
+                                linkTableId={field.linkTableId}
+                                label={fieldLabel(field, cfgMap.get(field.id))}
+                                dateDisplay={cfg?.dateDisplay}
+                              />
+                              {!manual && inferred && !selectTargetValue(
+                                inferred,
+                                field,
+                                optionsOf(config.tableId, field),
+                              ).value ? (
+                                <div className="cfg-hint">
+                                  推断值「{inferred}」不在该字段的选项中，提交时不会写入，请补充选项或在规则表中修正
+                                </div>
+                              ) : null}
+                            </>
                           ) : (
                             <FieldEditor
                               field={field}

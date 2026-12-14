@@ -3,6 +3,7 @@ import type { DragEvent } from 'react';
 import { Button, Input, Modal, Select, Spin, Switch, Tag, Toast } from '@douyinfe/semi-ui';
 import { FieldType } from '@lark-base-open/js-sdk';
 import type {
+  DocInferRule,
   DocMapping,
   DocSource,
   DocSubConfig,
@@ -147,6 +148,8 @@ export function DocSection({ config, fields, tables, onChange }: Props) {
     rows: Array<{ from: string; to: string }>;
     apply: (rows: Array<{ from: string; to: string }>) => void;
   } | null>(null);
+  /** 推断规则表字段（按规则表 id 缓存，用于选择三列） */
+  const [inferTableFields, setInferTableFields] = useState<Record<string, FieldMetaLite[]>>({});
   const [loading, setLoading] = useState(false);
   /** 子表字段拖拽排序状态 */
   const [subDrag, setSubDrag] = useState<SubDragState | null>(null);
@@ -665,6 +668,221 @@ export function DocSection({ config, fields, tables, onChange }: Props) {
     { src: 'hop2', label: '客户', fields: hop2Sources },
   ];
 
+  const inferRules = doc.inferRules ?? [];
+  const inferTableKey = Array.from(
+    new Set(inferRules.map((r) => r.ruleTableId).filter(Boolean)),
+  ).join(',');
+
+  // 规则表字段：选中规则表后加载一次，用于选择键列 / 结果列 / 变体列
+  useEffect(() => {
+    if (!inferTableKey) return;
+    let alive = true;
+    (async () => {
+      const next: Record<string, FieldMetaLite[]> = {};
+      await Promise.all(
+        inferTableKey.split(',').map(async (tableId) => {
+          try {
+            next[tableId] = await listFields(tableId);
+          } catch {
+            next[tableId] = [];
+          }
+        }),
+      );
+      if (alive) setInferTableFields((prev) => ({ ...prev, ...next }));
+    })();
+    return () => {
+      alive = false;
+    };
+  }, [inferTableKey]);
+
+  const patchInferRule = (idx: number, patch: Partial<DocInferRule>) => {
+    const list = inferRules.map((r, i) => (i === idx ? { ...r, ...patch } : r));
+    onChange(updateDoc(config, { inferRules: list }));
+  };
+
+  const addInferRule = () => {
+    const list: DocInferRule[] = [
+      ...inferRules,
+      {
+        tableId: config.tableId ?? '',
+        fieldId: '',
+        keySrc: 'hop1',
+        keyFieldId: '',
+        ruleTableId: '',
+        ruleKeyFieldId: '',
+        ruleValueFieldId: '',
+      },
+    ];
+    onChange(updateDoc(config, { inferRules: list }));
+  };
+
+  const removeInferRule = (idx: number) => {
+    onChange(updateDoc(config, { inferRules: inferRules.filter((_, i) => i !== idx) }));
+  };
+
+  /** 推断来源字段候选：主表 / 合同 / 客户三个层级 */
+  const inferSourceFields = (src: DocSource): FieldMetaLite[] =>
+    src === 'main' ? mainSources : src === 'hop1' ? hop1Sources : hop2Sources;
+
+  const renderInferRules = () => (
+    <div className="doc-map">
+      <div className="doc-map-head">
+        <h3>组合推断（如：产品系列 = 合同产品线 + 模组）</h3>
+        <span className="cfg-hint">
+          主键字段查规则表得到基础值；后缀来源含触发值、且规则表标记为「有开发变体」时追加后缀。
+          规则表里查不到时显示兜底文案并且不写入；表单中推断值可人工改选。
+        </span>
+      </div>
+      {inferRules.length ? (
+        inferRules.map((rule, idx) => {
+          const ruleFields = inferTableFields[rule.ruleTableId] ?? [];
+          const keyFields = inferSourceFields(rule.keySrc);
+          const suffixSrc = rule.suffixSrc ?? rule.keySrc;
+          const suffixFields = inferSourceFields(suffixSrc);
+          const fieldOpts = [
+            { label: '主表', value: 'main' },
+            { label: '合同', value: 'hop1' },
+            { label: '客户', value: 'hop2' },
+          ];
+          return (
+            <div className="pick-rule-row" key={`${rule.fieldId}:${idx}`}>
+              <div className="pick-rule-line">
+                <span className="pick-rule-label">目标字段</span>
+                <Select
+                  size="small"
+                  className="pick-rule-field"
+                  value={rule.fieldId}
+                  placeholder="选择要自动推断的单选字段"
+                  optionList={fields
+                    .filter((f) => f.type === FT.SingleSelect)
+                    .map((f) => ({ label: f.name, value: f.id }))}
+                  onChange={(v) => patchInferRule(idx, { fieldId: String(v ?? '') })}
+                />
+                <span className="pick-rule-label">主键来源</span>
+                <Select
+                  size="small"
+                  style={{ width: 92 }}
+                  value={rule.keySrc}
+                  optionList={fieldOpts}
+                  onChange={(v) => patchInferRule(idx, { keySrc: String(v) as DocSource, keyFieldId: '' })}
+                />
+                <Select
+                  size="small"
+                  className="pick-rule-source"
+                  value={rule.keyFieldId}
+                  placeholder="产品线字段"
+                  optionList={keyFields.map((f) => ({ label: f.name, value: f.id }))}
+                  onChange={(v) => patchInferRule(idx, { keyFieldId: String(v ?? '') })}
+                />
+              </div>
+              <div className="pick-rule-line">
+                <span className="pick-rule-label">后缀来源</span>
+                <Select
+                  size="small"
+                  style={{ width: 92 }}
+                  value={suffixSrc}
+                  optionList={fieldOpts}
+                  onChange={(v) =>
+                    patchInferRule(idx, { suffixSrc: String(v) as DocSource, suffixFieldId: '' })
+                  }
+                />
+                <Select
+                  size="small"
+                  className="pick-rule-source"
+                  value={rule.suffixFieldId ?? ''}
+                  placeholder="模组字段（多选）"
+                  optionList={suffixFields.map((f) => ({ label: f.name, value: f.id }))}
+                  onChange={(v) => patchInferRule(idx, { suffixFieldId: String(v ?? '') })}
+                />
+                <Input
+                  size="small"
+                  style={{ width: 110 }}
+                  value={rule.suffixTrigger ?? ''}
+                  placeholder="触发值：开发费"
+                  onChange={(v) => patchInferRule(idx, { suffixTrigger: v })}
+                />
+                <Input
+                  size="small"
+                  style={{ width: 96 }}
+                  value={rule.suffixText ?? ''}
+                  placeholder="后缀：(开发)"
+                  onChange={(v) => patchInferRule(idx, { suffixText: v })}
+                />
+              </div>
+              <div className="pick-rule-line">
+                <span className="pick-rule-label">规则表</span>
+                <Select
+                  size="small"
+                  className="pick-rule-table"
+                  filter
+                  value={rule.ruleTableId}
+                  placeholder="产品线对照表"
+                  optionList={tables.map((t) => ({ label: t.name, value: t.id }))}
+                  onChange={(v) =>
+                    patchInferRule(idx, {
+                      ruleTableId: String(v ?? ''),
+                      ruleKeyFieldId: '',
+                      ruleValueFieldId: '',
+                      ruleVariantFieldId: undefined,
+                    })
+                  }
+                />
+                <Select
+                  size="small"
+                  className="pick-rule-field"
+                  value={rule.ruleKeyFieldId}
+                  placeholder="键列：合同产品线"
+                  optionList={ruleFields.map((f) => ({ label: f.name, value: f.id }))}
+                  onChange={(v) => patchInferRule(idx, { ruleKeyFieldId: String(v ?? '') })}
+                />
+                <Select
+                  size="small"
+                  className="pick-rule-field"
+                  value={rule.ruleValueFieldId}
+                  placeholder="结果列：产品系列"
+                  optionList={ruleFields.map((f) => ({ label: f.name, value: f.id }))}
+                  onChange={(v) => patchInferRule(idx, { ruleValueFieldId: String(v ?? '') })}
+                />
+                <Select
+                  size="small"
+                  className="pick-rule-field"
+                  value={rule.ruleVariantFieldId ?? ''}
+                  placeholder="变体列：有无开发变体"
+                  optionList={ruleFields.map((f) => ({ label: f.name, value: f.id }))}
+                  onChange={(v) =>
+                    patchInferRule(idx, { ruleVariantFieldId: String(v ?? '') || undefined })
+                  }
+                />
+                <Input
+                  size="small"
+                  style={{ width: 80 }}
+                  value={rule.ruleVariantYes ?? ''}
+                  placeholder="有"
+                  onChange={(v) => patchInferRule(idx, { ruleVariantYes: v })}
+                />
+                <Input
+                  size="small"
+                  style={{ width: 96 }}
+                  value={rule.missText ?? ''}
+                  placeholder="待映射"
+                  onChange={(v) => patchInferRule(idx, { missText: v })}
+                />
+                <Button size="small" theme="borderless" onClick={() => removeInferRule(idx)}>
+                  删除
+                </Button>
+              </div>
+            </div>
+          );
+        })
+      ) : (
+        <div className="cfg-empty">未配置组合推断规则</div>
+      )}
+      <Button size="small" onClick={addInferRule}>
+        + 新增推断规则
+      </Button>
+    </div>
+  );
+
   /** 打开值映射弹窗：按来源字段选项逐项指定目标选项 */
   const openValueMap = async (opt: {
     target: FieldMetaLite;
@@ -887,6 +1105,8 @@ export function DocSection({ config, fields, tables, onChange }: Props) {
               )
             )}
           </div>
+
+          {contractTableId ? renderInferRules() : null}
 
           {fields.filter((f) => f.type === FT.User).length ? (
             <div className="doc-map">

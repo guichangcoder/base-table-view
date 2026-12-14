@@ -1739,6 +1739,11 @@ p.cfg-hint {
   flex-wrap: wrap;
 }
 
+.pick-rule-label {
+  font-size: 12px;
+  color: var(--semi-color-text-2);
+}
+
 .pick-rule-table {
   width: 150px;
 }

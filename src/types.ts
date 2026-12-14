@@ -244,6 +244,38 @@ export interface DocConfig {
   userRules?: UserFieldRule[];
   /** 关联记录取值规则（从客户档案反向关联的地址 / 联系人中选择，支持新建） */
   relatedPickRules?: RelatedPickRule[];
+  /** 组合推断规则（如：合同产品线 + 模组 → 产品系列） */
+  inferRules?: DocInferRule[];
+}
+
+/**
+ * 组合推断规则：目标字段由「主键来源字段」查规则表得到一个基础值，
+ * 再由「后缀来源字段」是否含触发值，决定是否追加后缀（如 (开发)）。
+ * 例：目标=产品系列，主键=合同产品线，后缀来源=模组（含「开发费」），规则表=产品线对照表。
+ */
+export interface DocInferRule {
+  /** 目标表 id（主表 = config.tableId） */
+  tableId: string;
+  /** 目标字段 id（单选） */
+  fieldId: string;
+  /** 主键来源层级与字段（产品线） */
+  keySrc: DocSource;
+  keyFieldId: string;
+  /** 后缀来源层级与字段（模组，多选）；不配置则不判断后缀 */
+  suffixSrc?: DocSource;
+  suffixFieldId?: string;
+  /** 触发值（如「开发费」）与追加的后缀文本（如「(开发)」） */
+  suffixTrigger?: string;
+  suffixText?: string;
+  /** 规则表：表 id 与三列（键列 / 结果列 / 开发变体列） */
+  ruleTableId: string;
+  ruleKeyFieldId: string;
+  ruleValueFieldId: string;
+  ruleVariantFieldId?: string;
+  /** 变体列中视为「有开发变体」的值，默认「有」 */
+  ruleVariantYes?: string;
+  /** 键在规则表里查不到时的展示文本，默认「待映射」 */
+  missText?: string;
 }
 
 /** 持久化根对象（customConfig） */
