@@ -64,8 +64,7 @@ import {
 import { FieldEditor } from './FieldEditor';
 import { LinkFieldSelect } from './LinkFieldSelect';
 import {
-  EMPTY_INFER_TABLE,
-  loadInferTable,
+  buildInferTable,
   lookupInfer,
   similarKeys,
   type InferTableData,
@@ -839,47 +838,17 @@ export function DocForm({
     });
   }, [open, rows, allPickRules, pickCandidates]);
 
-  /** 组合推断：规则表 id → (键文本 → 结果/变体)，打开表单时读取一次 */
-  const inferRules = config.doc?.inferRules ?? [];
-  const inferRuleKey = JSON.stringify(inferRules);
-  const [inferTables, setInferTables] = useState<Record<string, InferTableData>>({});
+  /** 组合推断：目标字段 id → 由内置规则行直接构建的查找表（无需读取数据表） */
+  const inferRules: DocInferRule[] = config.doc?.inferRules ?? [];
+  const inferTables = useMemo(() => {
+    const next: Record<string, InferTableData> = {};
+    inferRules.forEach((r) => {
+      if (r.fieldId) next[r.fieldId] = buildInferTable(r.ruleRows);
+    });
+    return next;
+  }, [inferRules]);
   /** 已打印过未命中诊断的「目标字段|来源键」签名，避免重复渲染刷屏 */
   const inferMissLogRef = useRef<Set<string>>(new Set());
-
-  useEffect(() => {
-    if (!open) return;
-    const rules: DocInferRule[] = config.doc?.inferRules ?? [];
-    const tableIds = Array.from(new Set(rules.map((r) => r.ruleTableId).filter(Boolean)));
-    if (!tableIds.length) {
-      setInferTables({});
-      return;
-    }
-    let alive = true;
-    (async () => {
-      const next: Record<string, InferTableData> = {};
-      await Promise.all(
-        tableIds.map(async (tableId) => {
-          const rule = rules.find((r) => r.ruleTableId === tableId);
-          if (!rule) return;
-          try {
-            next[tableId] = await loadInferTable(
-              tableId,
-              rule.ruleKeyFieldId,
-              rule.ruleValueFieldId,
-              rule.ruleVariantFieldId,
-            );
-          } catch (e) {
-            console.warn('[DocForm] 推断规则表读取失败:', e);
-            next[tableId] = EMPTY_INFER_TABLE;
-          }
-        }),
-      );
-      if (alive) setInferTables(next);
-    })();
-    return () => {
-      alive = false;
-    };
-  }, [open, inferRuleKey]);
 
   if (!open) return null;
 
@@ -973,7 +942,7 @@ export function DocForm({
     const keys = inferSourceTexts(row, rule.keySrc, rule.keyFieldId)
       .map((t) => t.trim())
       .filter(Boolean);
-    const table = inferTables[rule.ruleTableId];
+    const table = inferTables[rule.fieldId];
     return { rule, keys, table, hit: lookupInfer(table, keys) };
   };
 
@@ -992,10 +961,9 @@ export function DocForm({
         inferMissLogRef.current.add(sig);
         console.info('[DocForm] 组合推断未命中规则表', {
           目标字段: fieldId,
-          规则表: info.table?.tableName || info.rule.ruleTableId,
           来源键: info.keys,
-          规则表键总数: info.table?.keys.length ?? 0,
-          规则表键示例: (info.table?.keys ?? []).slice(0, 20),
+          内置规则键总数: info.table?.keys.length ?? 0,
+          内置规则键示例: (info.table?.keys ?? []).slice(0, 20),
           相近键: similarKeys(info.table, info.keys),
         });
       }
@@ -1017,7 +985,8 @@ export function DocForm({
         info.rule.suffixFieldId,
       ).some((t) => t.includes(info.rule.suffixTrigger as string));
       const variantYes = info.rule.ruleVariantYes?.trim() || '有';
-      if (hasTrigger && (!info.rule.ruleVariantFieldId || hitRow.variant === variantYes)) {
+      // 命中行未标注变体时沿用原行为允许追加；标注为「无」等其它值时不追加
+      if (hasTrigger && (!hitRow.variant || hitRow.variant === variantYes)) {
         out = `${out}${info.rule.suffixText}`;
       }
     }
@@ -2536,11 +2505,11 @@ export function DocForm({
                                       const sim = similarKeys(info.table, info.keys);
                                       return (
                                         <div className="cfg-hint">
-                                          组合推断未在规则表命中：来源键「
+                                          组合推断未在内置规则命中：来源键「
                                           {info.keys.join('、')}」（
-                                          {cnt ? `规则表共 ${cnt} 个键` : '规则表未读到键'}
+                                          {cnt ? `内置规则共 ${cnt} 个键` : '内置规则行未配置'}
                                           {sim.length ? `，相近键：${sim.join('、')}` : ''}
-                                          ）。请检查规则表键列或来源字段取值
+                                          ）。请检查内置规则键或来源字段取值
                                         </div>
                                       );
                                     }
@@ -2555,7 +2524,7 @@ export function DocForm({
                                     return empty ? (
                                       <div className="cfg-hint">
                                         推断值「{info.hit.row.value}
-                                        」不在该字段的选项中，提交时不会写入，请补充选项或在规则表中修正
+                                        」不在该字段的选项中，提交时不会写入，请补充选项或在内置规则中修正
                                       </div>
                                     ) : null;
                                   })()

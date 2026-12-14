@@ -4,6 +4,7 @@ import {
   type ButtonDisableRule,
   type ButtonHttpConfig,
   type DocConfig,
+  type DocInferRow,
   type DocInferRule,
   type DocMapItem,
   type DocMapping,
@@ -236,18 +237,30 @@ function compactRelatedPickRule(r: RelatedPickRule): RelatedPickRule | undefined
   return out;
 }
 
-/** 组合推断规则瘦身：目标、主键来源、规则表三列为必填 */
+/** 组合推断内置规则行瘦身：键与结果值为必填，变体可空 */
+function compactInferRow(row: DocInferRow): DocInferRow | undefined {
+  const key = row?.key?.trim();
+  const value = row?.value?.trim();
+  if (!key || !value) return undefined;
+  const out: DocInferRow = { key, value };
+  const variant = row.variant?.trim();
+  if (variant) out.variant = variant;
+  return out;
+}
+
+/** 组合推断规则瘦身：目标、主键来源、内置规则行为必填 */
 function compactInferRule(r: DocInferRule): DocInferRule | undefined {
-  if (!r || !r.tableId || !r.fieldId) return undefined;
-  if (!r.keyFieldId || !r.ruleTableId || !r.ruleKeyFieldId || !r.ruleValueFieldId) return undefined;
+  if (!r || !r.tableId || !r.fieldId || !r.keyFieldId) return undefined;
+  const ruleRows = (r.ruleRows ?? [])
+    .map(compactInferRow)
+    .filter((x): x is DocInferRow => !!x);
+  if (!ruleRows.length) return undefined;
   const out: DocInferRule = {
     tableId: r.tableId,
     fieldId: r.fieldId,
     keySrc: isSource(r.keySrc) ? r.keySrc : 'hop1',
     keyFieldId: r.keyFieldId,
-    ruleTableId: r.ruleTableId,
-    ruleKeyFieldId: r.ruleKeyFieldId,
-    ruleValueFieldId: r.ruleValueFieldId,
+    ruleRows,
   };
   if (r.suffixFieldId) {
     out.suffixSrc = isSource(r.suffixSrc) ? r.suffixSrc : out.keySrc;
@@ -255,7 +268,6 @@ function compactInferRule(r: DocInferRule): DocInferRule | undefined {
     if (r.suffixTrigger?.trim()) out.suffixTrigger = r.suffixTrigger.trim();
     if (r.suffixText?.trim()) out.suffixText = r.suffixText.trim();
   }
-  if (r.ruleVariantFieldId) out.ruleVariantFieldId = r.ruleVariantFieldId;
   if (r.ruleVariantYes?.trim()) out.ruleVariantYes = r.ruleVariantYes.trim();
   if (r.missText?.trim()) out.missText = r.missText.trim();
   return out;
@@ -502,29 +514,38 @@ function hydrateRelatedPickRule(raw: unknown): RelatedPickRule | undefined {
   return out;
 }
 
+function hydrateInferRow(raw: unknown): DocInferRow | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const o = raw as Record<string, unknown>;
+  const str = (v: unknown) => (typeof v === 'string' ? v : '');
+  const key = str(o.key).trim();
+  const value = str(o.value).trim();
+  if (!key || !value) return undefined;
+  const variant = str(o.variant).trim();
+  return { key, value, ...(variant ? { variant } : {}) };
+}
+
 function hydrateInferRule(raw: unknown): DocInferRule | undefined {
   if (!raw || typeof raw !== 'object') return undefined;
   const r = raw as Record<string, unknown>;
   if (!r.tableId || !r.fieldId || !r.keyFieldId) return undefined;
-  if (!r.ruleTableId || !r.ruleKeyFieldId || !r.ruleValueFieldId) return undefined;
+  const ruleRows = Array.isArray(r.ruleRows)
+    ? r.ruleRows.map(hydrateInferRow).filter((x): x is DocInferRow => !!x)
+    : [];
+  if (!ruleRows.length) return undefined;
   const str = (v: unknown) => (typeof v === 'string' ? v : '');
   const out: DocInferRule = {
     tableId: String(r.tableId),
     fieldId: String(r.fieldId),
     keySrc: isSource(r.keySrc) ? r.keySrc : 'hop1',
     keyFieldId: String(r.keyFieldId),
-    ruleTableId: String(r.ruleTableId),
-    ruleKeyFieldId: String(r.ruleKeyFieldId),
-    ruleValueFieldId: String(r.ruleValueFieldId),
+    ruleRows,
   };
   if (typeof r.suffixFieldId === 'string' && r.suffixFieldId) {
     out.suffixSrc = isSource(r.suffixSrc) ? r.suffixSrc : out.keySrc;
     out.suffixFieldId = r.suffixFieldId;
     if (str(r.suffixTrigger)) out.suffixTrigger = str(r.suffixTrigger);
     if (str(r.suffixText)) out.suffixText = str(r.suffixText);
-  }
-  if (typeof r.ruleVariantFieldId === 'string' && r.ruleVariantFieldId) {
-    out.ruleVariantFieldId = r.ruleVariantFieldId;
   }
   if (str(r.ruleVariantYes)) out.ruleVariantYes = str(r.ruleVariantYes);
   if (str(r.missText)) out.missText = str(r.missText);

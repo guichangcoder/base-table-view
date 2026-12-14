@@ -1,11 +1,8 @@
 /**
- * 组合推断：读取规则表（如「产品线对照表」），构建「键文本 → 结果值与开发变体」的查找表。
- * 只负责读表与文本取值，具体判定（是否追加后缀、兜底文案）由调用方按配置执行。
+ * 组合推断：由插件后台内置的规则行构建「键文本 → 结果值与开发变体」的查找表。
+ * 只负责构建查找表与文本取值，具体判定（是否追加后缀、兜底文案）由调用方按配置执行。
  */
-import type { FieldMetaLite, RecordRow } from '../types';
-import { getTableName, listFieldsCached } from './baseService';
-import { listRecords } from './recordService';
-import { displayCell, formatCellValue } from '../utils/valueConverter';
+import type { DocInferRow } from '../types';
 
 export interface InferRuleRow {
   /** 规则结果（目标字段的选项名称） */
@@ -19,10 +16,8 @@ export interface InferTableData {
   exact: Map<string, InferRuleRow>;
   /** 归一化匹配：归一化键 → 行（去空白 / 全角半角 / 括号内容 / 大小写） */
   normalized: Map<string, InferRuleRow>;
-  /** 规则表全部键（原始文本，用于诊断与近似提示） */
+  /** 全部键（原始文本，用于诊断与近似提示） */
   keys: string[];
-  /** 规则表名称（诊断用） */
-  tableName?: string;
 }
 
 /** 查表结果：命中行 + 命中的来源键 + 是否走了归一化匹配 */
@@ -56,51 +51,26 @@ export function normalizeKey(input: string): string {
     .toLowerCase();
 }
 
-/** 分页读取规则表：同时建精确映射与归一化映射；键为空的记录忽略，同键以先出现的为准 */
-export async function loadInferTable(
-  tableId: string,
-  keyFieldId: string,
-  valueFieldId: string,
-  variantFieldId?: string,
-): Promise<InferTableData> {
+/** 由内置规则行构建查找表：同时建精确映射与归一化映射；键/值为空的行忽略，同键以先出现的为准 */
+export function buildInferTable(rows: DocInferRow[] | undefined): InferTableData {
   const exact = new Map<string, InferRuleRow>();
   const normalized = new Map<string, InferRuleRow>();
   const keys: string[] = [];
-  if (!tableId || !keyFieldId || !valueFieldId) {
-    return { exact, normalized, keys };
-  }
-  const fields: FieldMetaLite[] = await listFieldsCached(tableId);
-  const byId = new Map(fields.map((f) => [f.id, f]));
-  const textOf = (row: RecordRow, fieldId: string): string =>
-    formatCellValue(displayCell(row, fieldId), byId.get(fieldId)).trim();
-
-  let pageToken: number | undefined;
-  for (let i = 0; i < 20; i += 1) {
-    const page = await listRecords(tableId, {
-      pageSize: 200,
-      ...(typeof pageToken === 'number' ? { pageToken } : {}),
-      fields,
-      withDisplay: true,
-    });
-    page.records.forEach((row) => {
-      const key = textOf(row, keyFieldId);
-      if (!key) return;
-      const data: InferRuleRow = {
-        value: textOf(row, valueFieldId),
-        variant: variantFieldId ? textOf(row, variantFieldId) : '',
-      };
-      if (!exact.has(key)) {
-        exact.set(key, data);
-        keys.push(key);
-      }
-      const nk = normalizeKey(key);
-      if (nk && !normalized.has(nk)) normalized.set(nk, data);
-    });
-    if (!page.hasMore || typeof page.pageToken !== 'number') break;
-    pageToken = page.pageToken;
-  }
-  const tableName = await getTableName(tableId).catch(() => '');
-  return { exact, normalized, keys, ...(tableName ? { tableName } : {}) };
+  (rows ?? []).forEach((r) => {
+    const key = (r?.key ?? '').trim();
+    if (!key) return;
+    const data: InferRuleRow = {
+      value: (r.value ?? '').trim(),
+      variant: (r.variant ?? '').trim(),
+    };
+    if (!exact.has(key)) {
+      exact.set(key, data);
+      keys.push(key);
+    }
+    const nk = normalizeKey(key);
+    if (nk && !normalized.has(nk)) normalized.set(nk, data);
+  });
+  return { exact, normalized, keys };
 }
 
 /**

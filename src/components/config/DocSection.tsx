@@ -1,8 +1,9 @@
 import { Fragment, useEffect, useMemo, useState } from 'react';
 import type { DragEvent } from 'react';
-import { Button, Input, Modal, Select, Spin, Switch, Tag, Toast } from '@douyinfe/semi-ui';
+import { Button, Input, Modal, Select, Spin, Switch, Tag, TextArea, Toast } from '@douyinfe/semi-ui';
 import { FieldType } from '@lark-base-open/js-sdk';
 import type {
+  DocInferRow,
   DocInferRule,
   DocMapping,
   DocSource,
@@ -93,6 +94,50 @@ function withValueMap(
   return { items };
 }
 
+/** 默认内置产品线对照表：键=合同产品线，结果值=项目管理产品选项，变体=有无开发变体 */
+const DEFAULT_INFER_ROWS: DocInferRow[] = [
+  { key: 'A6', value: 'OA', variant: '有' },
+  { key: 'A8', value: 'OA', variant: '有' },
+  { key: 'NC', value: 'NC', variant: '有' },
+  { key: 'NCC', value: 'NCC', variant: '有' },
+  { key: 'T+', value: 'T+', variant: '有' },
+  { key: 'T+C', value: 'T+', variant: '有' },
+  { key: 'T+专属云', value: 'T+', variant: '有' },
+  { key: 'U8', value: 'U8', variant: '有' },
+  { key: 'U8-C', value: 'U8C', variant: '有' },
+  { key: 'U9', value: 'U9', variant: '有' },
+  { key: 'YonBIP旗舰版', value: 'BIP', variant: '有' },
+  { key: 'YonBIP超级版', value: 'BIP', variant: '有' },
+  { key: 'YonBIP高级版', value: 'BIP', variant: '有' },
+  { key: 'Yonsuite', value: 'Yonsuite', variant: '有' },
+];
+
+/**
+ * 批量粘贴解析：每行一条规则，列以制表符 / 逗号（含全角）分隔。
+ * 列顺序对齐「产品线对照表」：结果值（项目管理产品选项）/ 键（合同产品线）/ 开发变体（有无开发变体）。
+ * 首行若是表头（含「合同产品线」或「项目管理产品选项」）自动跳过；键或结果值为空的行忽略。
+ */
+function parseInferRows(text: string): DocInferRow[] {
+  const rows: DocInferRow[] = [];
+  text.split(/\r?\n/).forEach((line, i) => {
+    const raw = line.trim();
+    if (!raw) return;
+    if (i === 0 && (/合同产品线/.test(raw) || /项目管理产品选项/.test(raw))) return;
+    const cols = raw.split(/[\t,，]/).map((c) => c.trim());
+    const value = cols[0] ?? '';
+    const key = cols[1] ?? '';
+    if (!key || !value) return;
+    const variant = (cols[2] ?? '').trim();
+    rows.push(variant ? { key, value, variant } : { key, value });
+  });
+  return rows;
+}
+
+/** 将内置规则行序列化成可编辑文本（列顺序：结果值 / 键 / 变体） */
+function inferRowsToText(rows: DocInferRow[] | undefined): string {
+  return (rows ?? []).map((r) => [r.value, r.key, r.variant ?? ''].join('\t')).join('\n');
+}
+
 /** 可带出的来源字段：含查找引用 / 公式等只读字段与关联字段（取其展示文本），排除按钮 */
 function sourceCandidates(list: FieldMetaLite[], excludeId?: string): FieldMetaLite[] {
   return list.filter(
@@ -149,8 +194,11 @@ export function DocSection({ config, fields, tables, onChange }: Props) {
     rows: Array<{ from: string; to: string }>;
     apply: (rows: Array<{ from: string; to: string }>) => void;
   } | null>(null);
-  /** 推断规则表字段（按规则表 id 缓存，用于选择三列） */
-  const [inferTableFields, setInferTableFields] = useState<Record<string, FieldMetaLite[]>>({});
+  /** 组合推断内置规则批量粘贴弹窗 */
+  const [inferPaste, setInferPaste] = useState<{
+    text: string;
+    apply: (rows: DocInferRow[]) => void;
+  } | null>(null);
   const [loading, setLoading] = useState(false);
   /** 子表字段拖拽排序状态 */
   const [subDrag, setSubDrag] = useState<SubDragState | null>(null);
@@ -670,31 +718,6 @@ export function DocSection({ config, fields, tables, onChange }: Props) {
   ];
 
   const inferRules = doc.inferRules ?? [];
-  const inferTableKey = Array.from(
-    new Set(inferRules.map((r) => r.ruleTableId).filter(Boolean)),
-  ).join(',');
-
-  // 规则表字段：选中规则表后加载一次，用于选择键列 / 结果列 / 变体列
-  useEffect(() => {
-    if (!inferTableKey) return;
-    let alive = true;
-    (async () => {
-      const next: Record<string, FieldMetaLite[]> = {};
-      await Promise.all(
-        inferTableKey.split(',').map(async (tableId) => {
-          try {
-            next[tableId] = await listFields(tableId);
-          } catch {
-            next[tableId] = [];
-          }
-        }),
-      );
-      if (alive) setInferTableFields((prev) => ({ ...prev, ...next }));
-    })();
-    return () => {
-      alive = false;
-    };
-  }, [inferTableKey]);
 
   const patchInferRule = (idx: number, patch: Partial<DocInferRule>) => {
     const list = inferRules.map((r, i) => (i === idx ? { ...r, ...patch } : r));
@@ -709,9 +732,7 @@ export function DocSection({ config, fields, tables, onChange }: Props) {
         fieldId: '',
         keySrc: 'hop1',
         keyFieldId: '',
-        ruleTableId: '',
-        ruleKeyFieldId: '',
-        ruleValueFieldId: '',
+        ruleRows: DEFAULT_INFER_ROWS.map((r) => ({ ...r })),
       },
     ];
     onChange(updateDoc(config, { inferRules: list }));
@@ -719,6 +740,20 @@ export function DocSection({ config, fields, tables, onChange }: Props) {
 
   const removeInferRule = (idx: number) => {
     onChange(updateDoc(config, { inferRules: inferRules.filter((_, i) => i !== idx) }));
+  };
+
+  /** 更新某条推断规则的第 ri 行内置规则 */
+  const patchInferRow = (idx: number, ri: number, patch: Partial<DocInferRow>) => {
+    const rows = (inferRules[idx]?.ruleRows ?? []).map((r, i) =>
+      i === ri ? { ...r, ...patch } : r,
+    );
+    patchInferRule(idx, { ruleRows: rows });
+  };
+
+  /** 删除某条推断规则的第 ri 行内置规则 */
+  const removeInferRow = (idx: number, ri: number) => {
+    const rows = (inferRules[idx]?.ruleRows ?? []).filter((_, i) => i !== ri);
+    patchInferRule(idx, { ruleRows: rows });
   };
 
   /** 推断来源字段候选：主表 / 合同 / 客户三个层级 */
@@ -730,13 +765,13 @@ export function DocSection({ config, fields, tables, onChange }: Props) {
       <div className="doc-map-head">
         <h3>组合推断（如：产品系列 = 合同产品线 + 模组）</h3>
         <span className="cfg-hint">
-          主键字段查规则表得到基础值；后缀来源含触发值、且规则表标记为「有开发变体」时追加后缀。
-          规则表里查不到时显示兜底文案并且不写入；表单中推断值可人工改选。
+          直接用下方内置规则行（键=合同产品线 → 结果值=项目管理产品选项）；
+          后缀来源含触发值、且命中行的变体=「有」时追加后缀。查不到键时显示兜底文案并且不写入；表单中推断值可人工改选。
         </span>
       </div>
       {inferRules.length ? (
         inferRules.map((rule, idx) => {
-          const ruleFields = inferTableFields[rule.ruleTableId] ?? [];
+          const rows = rule.ruleRows ?? [];
           const keyFields = inferSourceFields(rule.keySrc);
           const suffixSrc = rule.suffixSrc ?? rule.keySrc;
           const suffixFields = inferSourceFields(suffixSrc);
@@ -811,49 +846,66 @@ export function DocSection({ config, fields, tables, onChange }: Props) {
                 />
               </div>
               <div className="pick-rule-line">
-                <span className="pick-rule-label">规则表</span>
-                <Select
+                <span className="pick-rule-label">内置规则</span>
+                <span className="cfg-hint">
+                  共 {rows.length} 行（键=合同产品线，结果值=项目管理产品选项）
+                </span>
+                <Button
                   size="small"
-                  className="pick-rule-table"
-                  filter
-                  value={rule.ruleTableId}
-                  placeholder="产品线对照表"
-                  optionList={tables.map((t) => ({ label: t.name, value: t.id }))}
-                  onChange={(v) =>
-                    patchInferRule(idx, {
-                      ruleTableId: String(v ?? ''),
-                      ruleKeyFieldId: '',
-                      ruleValueFieldId: '',
-                      ruleVariantFieldId: undefined,
+                  onClick={() =>
+                    setInferPaste({
+                      text: inferRowsToText(rows),
+                      apply: (next) => patchInferRule(idx, { ruleRows: next }),
                     })
                   }
-                />
-                <Select
+                >
+                  批量粘贴导入
+                </Button>
+                <Button
                   size="small"
-                  className="pick-rule-field"
-                  value={rule.ruleKeyFieldId}
-                  placeholder="键列：合同产品线"
-                  optionList={ruleFields.map((f) => ({ label: f.name, value: f.id }))}
-                  onChange={(v) => patchInferRule(idx, { ruleKeyFieldId: String(v ?? '') })}
-                />
-                <Select
-                  size="small"
-                  className="pick-rule-field"
-                  value={rule.ruleValueFieldId}
-                  placeholder="结果列：产品系列"
-                  optionList={ruleFields.map((f) => ({ label: f.name, value: f.id }))}
-                  onChange={(v) => patchInferRule(idx, { ruleValueFieldId: String(v ?? '') })}
-                />
-                <Select
-                  size="small"
-                  className="pick-rule-field"
-                  value={rule.ruleVariantFieldId ?? ''}
-                  placeholder="变体列：有无开发变体"
-                  optionList={ruleFields.map((f) => ({ label: f.name, value: f.id }))}
-                  onChange={(v) =>
-                    patchInferRule(idx, { ruleVariantFieldId: String(v ?? '') || undefined })
-                  }
-                />
+                  theme="outline"
+                  onClick={() => patchInferRule(idx, { ruleRows: [...rows, { key: '', value: '' }] })}
+                >
+                  + 加一行
+                </Button>
+              </div>
+              {rows.length ? (
+                rows.map((row, ri) => (
+                  <div className="pick-rule-line" key={ri}>
+                    <span className="pick-rule-label">键</span>
+                    <Input
+                      size="small"
+                      style={{ width: 150 }}
+                      value={row.key}
+                      placeholder="合同产品线：U8-C"
+                      onChange={(v) => patchInferRow(idx, ri, { key: v })}
+                    />
+                    <span className="pick-rule-label">结果值</span>
+                    <Input
+                      size="small"
+                      style={{ width: 140 }}
+                      value={row.value}
+                      placeholder="项目管理产品选项：U8C"
+                      onChange={(v) => patchInferRow(idx, ri, { value: v })}
+                    />
+                    <span className="pick-rule-label">变体</span>
+                    <Input
+                      size="small"
+                      style={{ width: 72 }}
+                      value={row.variant ?? ''}
+                      placeholder="有"
+                      onChange={(v) => patchInferRow(idx, ri, { variant: v })}
+                    />
+                    <Button size="small" theme="borderless" onClick={() => removeInferRow(idx, ri)}>
+                      删除本行
+                    </Button>
+                  </div>
+                ))
+              ) : (
+                <div className="cfg-empty">暂未配置内置规则行</div>
+              )}
+              <div className="pick-rule-line">
+                <span className="pick-rule-label">变体命中值</span>
                 <Input
                   size="small"
                   style={{ width: 80 }}
@@ -861,6 +913,7 @@ export function DocSection({ config, fields, tables, onChange }: Props) {
                   placeholder="有"
                   onChange={(v) => patchInferRule(idx, { ruleVariantYes: v })}
                 />
+                <span className="pick-rule-label">兜底文案</span>
                 <Input
                   size="small"
                   style={{ width: 96 }}
@@ -869,7 +922,7 @@ export function DocSection({ config, fields, tables, onChange }: Props) {
                   onChange={(v) => patchInferRule(idx, { missText: v })}
                 />
                 <Button size="small" theme="borderless" onClick={() => removeInferRule(idx)}>
-                  删除
+                  删除规则
                 </Button>
               </div>
             </div>
@@ -1789,6 +1842,40 @@ export function DocSection({ config, fields, tables, onChange }: Props) {
           </div>
         </>
       )}
+
+      <Modal
+        title="批量粘贴内置规则"
+        visible={!!inferPaste}
+        width={560}
+        okText="导入"
+        cancelText="取消"
+        onCancel={() => setInferPaste(null)}
+        onOk={() => {
+          if (!inferPaste) return;
+          const rows = parseInferRows(inferPaste.text);
+          if (!rows.length) {
+            Toast.warning('未解析到有效规则行（每行至少需要结果值与键）');
+            return;
+          }
+          inferPaste.apply(rows);
+          setInferPaste(null);
+        }}
+      >
+        {inferPaste ? (
+          <div>
+            <p className="cfg-hint">
+              每行一条规则，列用制表符或逗号分隔，列顺序：项目管理产品选项（结果值）/ 合同产品线（键）/
+              有无开发变体（可选）。可直接从数据表复制粘贴；首行表头会自动忽略。导入会覆盖当前规则行。
+            </p>
+            <TextArea
+              rows={12}
+              value={inferPaste.text}
+              placeholder={'U8C\tU8-C\t有\nU9\tU9\t有'}
+              onChange={(v) => setInferPaste((prev) => (prev ? { ...prev, text: v } : prev))}
+            />
+          </div>
+        ) : null}
+      </Modal>
 
       <Modal
         title={`值映射：${mapEdit?.target.name ?? ''}`}

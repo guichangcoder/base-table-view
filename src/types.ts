@@ -249,9 +249,22 @@ export interface DocConfig {
 }
 
 /**
- * 组合推断规则：目标字段由「主键来源字段」查规则表得到一个基础值，
+ * 组合推断内置规则行：键（合同产品线）→ 结果值（项目管理产品选项）+ 开发变体。
+ * 规则直接维护在插件后台，新建/编辑单据时无需读取数据表。
+ */
+export interface DocInferRow {
+  /** 键：来源字段内容（如合同产品线「U8-C」） */
+  key: string;
+  /** 结果：目标字段的选项名称（如「U8C」） */
+  value: string;
+  /** 开发变体标记（如「有 / 无」）；不填则不参与后缀判断 */
+  variant?: string;
+}
+
+/**
+ * 组合推断规则：目标字段由「主键来源字段」查内置规则行得到一个基础值，
  * 再由「后缀来源字段」是否含触发值，决定是否追加后缀（如 (开发)）。
- * 例：目标=产品系列，主键=合同产品线，后缀来源=模组（含「开发费」），规则表=产品线对照表。
+ * 例：目标=产品系列，主键=合同产品线，后缀来源=模组（含「开发费」），规则=内置产品线对照表。
  */
 export interface DocInferRule {
   /** 目标表 id（主表 = config.tableId） */
@@ -267,14 +280,11 @@ export interface DocInferRule {
   /** 触发值（如「开发费」）与追加的后缀文本（如「(开发)」） */
   suffixTrigger?: string;
   suffixText?: string;
-  /** 规则表：表 id 与三列（键列 / 结果列 / 开发变体列） */
-  ruleTableId: string;
-  ruleKeyFieldId: string;
-  ruleValueFieldId: string;
-  ruleVariantFieldId?: string;
+  /** 内置规则行（键 / 结果值 / 开发变体），按顺序匹配，重复键取第一条 */
+  ruleRows: DocInferRow[];
   /** 变体列中视为「有开发变体」的值，默认「有」 */
   ruleVariantYes?: string;
-  /** 键在规则表里查不到时的展示文本，默认「待映射」 */
+  /** 键在规则里查不到时的展示文本，默认「待映射」 */
   missText?: string;
 }
 

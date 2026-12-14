@@ -11,9 +11,12 @@ import type {
   DocSubConfig,
   FieldMetaLite,
 } from '../types';
+import { FieldType } from '@lark-base-open/js-sdk';
 import { getTableName, isEditableType, isLinkType, isRefType, listFieldsCached } from './baseService';
 import { extractLinkIds, getRecordById, getRecordsByIds, userFieldIdsOf } from './recordService';
 import { formatCellValue, isEmptyValue } from '../utils/valueConverter';
+
+const FT = FieldType as any;
 
 function errMsg(e: unknown): string {
   return String((e as Error)?.message ?? e);
@@ -317,6 +320,28 @@ export async function fetchDocFillData(
   }
 }
 
+/**
+ * 选项字段原始值（选项 id / 选项对象 / 数组）→ 选项名称（数组保持多值，供下游逐值匹配）。
+ * 单指带出时来源选项 id 与目标选项 id 通常不同，必须归一成名称才能按「来源选项名 → 目标选项名」命中。
+ */
+function selectSourceNames(raw: unknown, field: FieldMetaLite): unknown {
+  const opts = field.options ?? [];
+  const nameOf = (v: unknown): string => {
+    if (v && typeof v === 'object' && !Array.isArray(v)) {
+      const o = v as Record<string, unknown>;
+      if (o.name !== undefined && o.name !== '') return String(o.name);
+      if (o.text !== undefined && o.text !== '') return String(o.text);
+      const id = o.id !== undefined ? String(o.id) : '';
+      return id ? opts.find((x) => x.id === id)?.name ?? id : '';
+    }
+    const s = String(v ?? '');
+    if (!s) return '';
+    return opts.find((x) => x.id === s)?.name ?? s;
+  };
+  if (Array.isArray(raw)) return raw.map(nameOf).filter(Boolean);
+  return nameOf(raw);
+}
+
 /** 按解析结果从来源记录取值（用于主表带出；子表在表单内按来源实时计算） */
 export function collectAuto(
   pairs: ResolvedMap[],
@@ -328,6 +353,11 @@ export function collectAuto(
     if (!row) return;
     const raw = row[p.from.id];
     if (isEmptyValue(raw)) return;
+    // 单选 / 多选来源：原始值是选项 id，先归一成选项名称，否则值映射与同名匹配都无法命中 → 目标字段为空
+    if (p.from.type === FT.SingleSelect || p.from.type === FT.MultiSelect) {
+      out[p.to.id] = selectSourceNames(raw, p.from);
+      return;
+    }
     // 引用类来源（关联、人员）带出到普通目标时取其展示文本，否则会写入记录 id / 用户 id
     if (isRefType(p.from.type) && !isRefType(p.to.type)) {
       const dispMap = p.src === 'hop1' ? data.hop1Display : p.src === 'hop2' ? data.hop2Display : undefined;
