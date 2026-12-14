@@ -833,6 +833,46 @@ export function DocForm({
     });
   }, [open, rows, allPickRules, pickCandidates]);
 
+  /** 组合推断：规则表 id → (键文本 → 结果/变体)，打开表单时读取一次 */
+  const inferRules = config.doc?.inferRules ?? [];
+  const inferRuleKey = JSON.stringify(inferRules);
+  const [inferTables, setInferTables] = useState<Record<string, Map<string, InferRuleRow>>>({});
+
+  useEffect(() => {
+    if (!open) return;
+    const rules: DocInferRule[] = config.doc?.inferRules ?? [];
+    const tableIds = Array.from(new Set(rules.map((r) => r.ruleTableId).filter(Boolean)));
+    if (!tableIds.length) {
+      setInferTables({});
+      return;
+    }
+    let alive = true;
+    (async () => {
+      const next: Record<string, Map<string, InferRuleRow>> = {};
+      await Promise.all(
+        tableIds.map(async (tableId) => {
+          const rule = rules.find((r) => r.ruleTableId === tableId);
+          if (!rule) return;
+          try {
+            next[tableId] = await loadInferTable(
+              tableId,
+              rule.ruleKeyFieldId,
+              rule.ruleValueFieldId,
+              rule.ruleVariantFieldId,
+            );
+          } catch (e) {
+            console.warn('[DocForm] 推断规则表读取失败:', e);
+            next[tableId] = new Map();
+          }
+        }),
+      );
+      if (alive) setInferTables(next);
+    })();
+    return () => {
+      alive = false;
+    };
+  }, [open, inferRuleKey]);
+
   if (!open) return null;
 
   const patchRow = (key: string, patch: Partial<MainRowState>) =>
@@ -886,46 +926,6 @@ export function DocForm({
         };
       }),
     );
-
-  /** 组合推断：规则表 id → (键文本 → 结果/变体)，打开表单时读取一次 */
-  const inferRules = config.doc?.inferRules ?? [];
-  const inferRuleKey = JSON.stringify(inferRules);
-  const [inferTables, setInferTables] = useState<Record<string, Map<string, InferRuleRow>>>({});
-
-  useEffect(() => {
-    if (!open) return;
-    const rules: DocInferRule[] = config.doc?.inferRules ?? [];
-    const tableIds = Array.from(new Set(rules.map((r) => r.ruleTableId).filter(Boolean)));
-    if (!tableIds.length) {
-      setInferTables({});
-      return;
-    }
-    let alive = true;
-    (async () => {
-      const next: Record<string, Map<string, InferRuleRow>> = {};
-      await Promise.all(
-        tableIds.map(async (tableId) => {
-          const rule = rules.find((r) => r.ruleTableId === tableId);
-          if (!rule) return;
-          try {
-            next[tableId] = await loadInferTable(
-              tableId,
-              rule.ruleKeyFieldId,
-              rule.ruleValueFieldId,
-              rule.ruleVariantFieldId,
-            );
-          } catch (e) {
-            console.warn('[DocForm] 推断规则表读取失败:', e);
-            next[tableId] = new Map();
-          }
-        }),
-      );
-      if (alive) setInferTables(next);
-    })();
-    return () => {
-      alive = false;
-    };
-  }, [open, inferRuleKey]);
 
   const inferRuleOf = (tableId: string | undefined, fieldId: string): DocInferRule | undefined =>
     inferRules.find((r) => r.tableId === tableId && r.fieldId === fieldId);
