@@ -63,7 +63,13 @@ import {
 } from '../../services/docService';
 import { FieldEditor } from './FieldEditor';
 import { LinkFieldSelect } from './LinkFieldSelect';
-import { loadInferTable, type InferRuleRow } from '../../services/inferService';
+import {
+  EMPTY_INFER_TABLE,
+  loadInferTable,
+  lookupInfer,
+  similarKeys,
+  type InferTableData,
+} from '../../services/inferService';
 
 const FT = FieldType as any;
 const COLS = 2;
@@ -836,7 +842,9 @@ export function DocForm({
   /** 组合推断：规则表 id → (键文本 → 结果/变体)，打开表单时读取一次 */
   const inferRules = config.doc?.inferRules ?? [];
   const inferRuleKey = JSON.stringify(inferRules);
-  const [inferTables, setInferTables] = useState<Record<string, Map<string, InferRuleRow>>>({});
+  const [inferTables, setInferTables] = useState<Record<string, InferTableData>>({});
+  /** 已打印过未命中诊断的「目标字段|来源键」签名，避免重复渲染刷屏 */
+  const inferMissLogRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
     if (!open) return;
@@ -848,7 +856,7 @@ export function DocForm({
     }
     let alive = true;
     (async () => {
-      const next: Record<string, Map<string, InferRuleRow>> = {};
+      const next: Record<string, InferTableData> = {};
       await Promise.all(
         tableIds.map(async (tableId) => {
           const rule = rules.find((r) => r.ruleTableId === tableId);
@@ -862,7 +870,7 @@ export function DocForm({
             );
           } catch (e) {
             console.warn('[DocForm] 推断规则表读取失败:', e);
-            next[tableId] = new Map();
+            next[tableId] = EMPTY_INFER_TABLE;
           }
         }),
       );
@@ -947,29 +955,70 @@ export function DocForm({
   };
 
   /**
+   * 组合推断查表：主键逐值（多值来源如查找引用/多选）尝试，先精确匹配再归一化回退。
+   * 返回 undefined = 无规则 / 编辑态（不重算）；返回 keys 与 table 供诊断复用。
+   */
+  const inferLookupOf = (
+    row: MainRowState,
+    fieldId: string,
+  ): {
+    rule: DocInferRule;
+    keys: string[];
+    table?: InferTableData;
+    hit?: ReturnType<typeof lookupInfer>;
+  } | undefined => {
+    if (editing) return undefined;
+    const rule = inferRuleOf(config.tableId, fieldId);
+    if (!rule) return undefined;
+    const keys = inferSourceTexts(row, rule.keySrc, rule.keyFieldId)
+      .map((t) => t.trim())
+      .filter(Boolean);
+    const table = inferTables[rule.ruleTableId];
+    return { rule, keys, table, hit: lookupInfer(table, keys) };
+  };
+
+  /**
    * 组合推断值：主键（产品线）查规则表得到基础系列；
    * 后缀来源（模组）含触发值、且该系列标记为「有开发变体」时追加后缀。
    * 返回 undefined = 无规则；返回空串 = 主键为空（不写入）。
    */
   const inferOf = (row: MainRowState, fieldId: string): string | undefined => {
-    // 编辑已有记录时保留历史值，不按当前合同重算，避免误改历史单据
-    if (editing) return undefined;
-    const rule = inferRuleOf(config.tableId, fieldId);
-    if (!rule) return undefined;
-    const key = inferSourceTexts(row, rule.keySrc, rule.keyFieldId).join('').trim();
-    if (!key) return '';
-    const hit = inferTables[rule.ruleTableId]?.get(key);
-    if (!hit) return rule.missText?.trim() || '待映射';
-    let out = hit.value;
-    if (rule.suffixFieldId && rule.suffixTrigger && rule.suffixText) {
+    const info = inferLookupOf(row, fieldId);
+    if (!info) return undefined;
+    if (!info.keys.length) return '';
+    if (!info.hit) {
+      const sig = `${fieldId}|${info.keys.join('|')}`;
+      if (!inferMissLogRef.current.has(sig)) {
+        inferMissLogRef.current.add(sig);
+        console.info('[DocForm] 组合推断未命中规则表', {
+          目标字段: fieldId,
+          规则表: info.table?.tableName || info.rule.ruleTableId,
+          来源键: info.keys,
+          规则表键总数: info.table?.keys.length ?? 0,
+          规则表键示例: (info.table?.keys ?? []).slice(0, 20),
+          相近键: similarKeys(info.table, info.keys),
+        });
+      }
+      return info.rule.missText?.trim() || '待映射';
+    }
+    const { row: hitRow, normalized, key } = info.hit;
+    if (normalized) {
+      console.info('[DocForm] 组合推断归一化匹配成功', {
+        目标字段: fieldId,
+        来源键: key,
+        命中值: hitRow.value,
+      });
+    }
+    let out = hitRow.value;
+    if (info.rule.suffixFieldId && info.rule.suffixTrigger && info.rule.suffixText) {
       const hasTrigger = inferSourceTexts(
         row,
-        rule.suffixSrc ?? rule.keySrc,
-        rule.suffixFieldId,
-      ).some((t) => t.includes(rule.suffixTrigger as string));
-      const variantYes = rule.ruleVariantYes?.trim() || '有';
-      if (hasTrigger && (!rule.ruleVariantFieldId || hit.variant === variantYes)) {
-        out = `${out}${rule.suffixText}`;
+        info.rule.suffixSrc ?? info.rule.keySrc,
+        info.rule.suffixFieldId,
+      ).some((t) => t.includes(info.rule.suffixTrigger as string));
+      const variantYes = info.rule.ruleVariantYes?.trim() || '有';
+      if (hasTrigger && (!info.rule.ruleVariantFieldId || hitRow.variant === variantYes)) {
+        out = `${out}${info.rule.suffixText}`;
       }
     }
     return out;
@@ -2478,15 +2527,39 @@ export function DocForm({
                                 label={fieldLabel(field, cfgMap.get(field.id))}
                                 dateDisplay={cfg?.dateDisplay}
                               />
-                              {!manual && inferred && !selectTargetValue(
-                                inferred,
-                                field,
-                                optionsOf(config.tableId, field),
-                              ).value ? (
-                                <div className="cfg-hint">
-                                  推断值「{inferred}」不在该字段的选项中，提交时不会写入，请补充选项或在规则表中修正
-                                </div>
-                              ) : null}
+                              {!manual
+                                ? (() => {
+                                    const info = inferLookupOf(row, field.id);
+                                    if (!info || !info.keys.length) return null;
+                                    if (!info.hit) {
+                                      const cnt = info.table?.keys.length ?? 0;
+                                      const sim = similarKeys(info.table, info.keys);
+                                      return (
+                                        <div className="cfg-hint">
+                                          组合推断未在规则表命中：来源键「
+                                          {info.keys.join('、')}」（
+                                          {cnt ? `规则表共 ${cnt} 个键` : '规则表未读到键'}
+                                          {sim.length ? `，相近键：${sim.join('、')}` : ''}
+                                          ）。请检查规则表键列或来源字段取值
+                                        </div>
+                                      );
+                                    }
+                                    const matched = selectTargetValue(
+                                      info.hit.row.value,
+                                      field,
+                                      optionsOf(config.tableId, field),
+                                    ).value;
+                                    const empty = Array.isArray(matched)
+                                      ? matched.length === 0
+                                      : matched === '';
+                                    return empty ? (
+                                      <div className="cfg-hint">
+                                        推断值「{info.hit.row.value}
+                                        」不在该字段的选项中，提交时不会写入，请补充选项或在规则表中修正
+                                      </div>
+                                    ) : null;
+                                  })()
+                                : null}
                             </>
                           ) : (
                             <FieldEditor

@@ -12,7 +12,7 @@ import {
   isUserType,
   listFieldsCached,
 } from './baseService';
-import { formatCellValue } from '../utils/valueConverter';
+import { cellTexts, displayCell, formatCellValue } from '../utils/valueConverter';
 import type { FieldMetaLite, FilterItem, LoadedRecordPage, RecordRow } from '../types';
 
 const FT = FieldType as any;
@@ -268,6 +268,40 @@ export async function listRecords(
     hasMore: !!res?.hasMore,
     total: typeof res?.total === 'number' ? res.total : undefined,
   };
+}
+
+/**
+ * 收集某字段在数据表中的去重展示文本（用于非选项类来源字段，如查找引用的值映射候选）。
+ * 最多扫 10 页、取满 limit 个不重复文本即止，避免大表全量扫描。
+ */
+export async function collectFieldTexts(
+  tableId: string,
+  field: FieldMetaLite,
+  limit = 300,
+): Promise<string[]> {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  let pageToken: number | undefined;
+  for (let i = 0; i < 10 && out.length < limit; i += 1) {
+    const page = await listRecords(tableId, {
+      pageSize: MAX_PAGE_SIZE,
+      ...(typeof pageToken === 'number' ? { pageToken } : {}),
+      fields: [field],
+      withDisplay: true,
+    });
+    page.records.forEach((row) => {
+      cellTexts(displayCell(row, field.id)).forEach((t) => {
+        const v = t.trim();
+        if (v && !seen.has(v)) {
+          seen.add(v);
+          out.push(v);
+        }
+      });
+    });
+    if (!page.hasMore || typeof page.pageToken !== 'number') break;
+    pageToken = page.pageToken;
+  }
+  return out.slice(0, limit);
 }
 
 /** 单条记录：可附带人员类字段的展示文本（姓名），避免详情/回读时显示成用户 id */

@@ -16,6 +16,7 @@ import type {
 } from '../../types';
 import { emptyDocConfig, updateDoc } from '../../utils/configOps';
 import { isEditableType, isLinkType, isReadonlyType, isSearchableType, listFields, listSelectOptions, type SelectOptionLite } from '../../services/baseService';
+import { collectFieldTexts } from '../../services/recordService';
 
 const FT = FieldType as any;
 
@@ -883,13 +884,31 @@ export function DocSection({ config, fields, tables, onChange }: Props) {
     </div>
   );
 
-  /** 打开值映射弹窗：按来源字段选项逐项指定目标选项 */
+  /**
+   * 读取来源字段的候选值：选项类字段取原生选项；
+   * 查找引用 / 只读等非选项类字段按来源表数据收集去重文本作为候选。
+   */
+  const loadSourceOptions = async (
+    tableId: string,
+    fieldId: string,
+    field?: FieldMetaLite,
+  ): Promise<SelectOptionLite[]> => {
+    if (!field || field.type === FT.SingleSelect || field.type === FT.MultiSelect) {
+      return await listSelectOptions(tableId, fieldId);
+    }
+    const texts = await collectFieldTexts(tableId, field);
+    return texts.map((t) => ({ id: t, name: t }));
+  };
+
+  /** 打开值映射弹窗：按来源字段取值逐项指定目标选项 */
   const openValueMap = async (opt: {
     target: FieldMetaLite;
     targetTableId: string | undefined;
     sourceTableId: string | undefined;
-    /** 来源字段 id：用于读取它的原生选项 */
+    /** 来源字段 id：选项类读取原生选项，其它类型按数据取文本 */
     valueMapSourceFieldId: string;
+    /** 来源字段元信息：用于判断是否选项类（查找引用等多值来源按文本收集） */
+    sourceField?: FieldMetaLite;
     valueMap: Array<{ from: string; to: string }>;
     apply: (rows: Array<{ from: string; to: string }>) => void;
   }) => {
@@ -900,13 +919,18 @@ export function DocSection({ config, fields, tables, onChange }: Props) {
     try {
       const [targetOptions, sourceOptions] = await Promise.all([
         listSelectOptions(opt.targetTableId, opt.target.id),
-        listSelectOptions(opt.sourceTableId, opt.valueMapSourceFieldId),
+        loadSourceOptions(opt.sourceTableId, opt.valueMapSourceFieldId, opt.sourceField),
       ]);
+      // 已配置但当前候选里没有的来源补进来，避免历史映射在弹窗中丢失
+      const extra = opt.valueMap
+        .filter((m) => m.from && !sourceOptions.some((o) => o.name === m.from))
+        .map((m) => ({ id: m.from, name: m.from }));
+      const merged = [...sourceOptions, ...extra];
       setMapEdit({
         target: opt.target,
         targetOptions,
-        sourceOptions,
-        rows: sourceOptions.map((o) => ({
+        sourceOptions: merged,
+        rows: merged.map((o) => ({
           from: o.name,
           to: opt.valueMap.find((m) => m.from === o.name)?.to ?? '',
         })),
@@ -954,11 +978,9 @@ export function DocSection({ config, fields, tables, onChange }: Props) {
             ? undefined
             : groups.find((g) => g.src === srcOf)?.fields.find((x) => x.id === cur.split('|')[1]);
       const valueMap = mapping?.items?.find((it) => it.to === target.id)?.valueMap ?? [];
-      const selectPair =
-        !!enableValueMap &&
-        (target.type === FT.SingleSelect || target.type === FT.MultiSelect) &&
-        !!srcField &&
-        (srcField.type === FT.SingleSelect || srcField.type === FT.MultiSelect);
+      // 值映射：单选 / 多选目标恒可配置（来源为查找引用 / 只读等多值字段时按来源数据取值映射）
+      const canValueMap =
+        !!enableValueMap && (target.type === FT.SingleSelect || target.type === FT.MultiSelect);
       return (
         <div className="doc-map-row" key={target.id}>
           <span className="doc-map-target" title={linkTarget ? `${target.name}（关联字段）` : target.name}>
@@ -985,21 +1007,26 @@ export function DocSection({ config, fields, tables, onChange }: Props) {
             ]}
             onChange={(v) => onMapping(setMapping(mapping, target.id, String(v ?? AUTO), defaultSrc))}
           />
-          {selectPair && srcField ? (
+          {canValueMap ? (
             <Button
               size="small"
               theme="borderless"
-              onClick={() =>
+              onClick={() => {
+                if (!srcField) {
+                  Toast.warning('请先为该字段选择来源字段，再配置值映射');
+                  return;
+                }
                 openValueMap({
                   target,
                   targetTableId: enableValueMap!.targetTableId,
                   sourceTableId: enableValueMap!.sourceTableIdOf(srcOf),
                   valueMapSourceFieldId: srcField.id,
+                  sourceField: srcField,
                   valueMap,
                   apply: (rows) =>
                     onMapping(withValueMap(mapping, target.id, srcOf, srcField.id, rows)),
-                })
-              }
+                });
+              }}
             >
               值映射{valueMap.length ? `（${valueMap.length}）` : ''}
             </Button>
@@ -1087,6 +1114,8 @@ export function DocSection({ config, fields, tables, onChange }: Props) {
                 已指定来源但未加入展示分组的字段，也会出现在单据表单中按来源带出（只读）。
                 单选 / 多选目标按来源文本匹配目标字段的选项名称（查找引用等多值来源取全部文本，单选取第一个命中项），
                 目标字段没有同名选项时不写入，并在表单该字段上提示「选项未匹配」。
+                来源与目标选项名称不一致时，点该行「值映射」逐项指定对应关系
+                （如「合同·开发类型」的值映射到「主表·是否有开发」的选项），来源是查找引用等多值字段也可按数据取值配置。
                 目标为关联字段时（如「主表·关联客户」），来源须同样为关联字段（如「合同·关联客户」），保存时写入其关联记录
               </span>
             </div>
@@ -1095,14 +1124,31 @@ export function DocSection({ config, fields, tables, onChange }: Props) {
             ) : mainTargets.length === 0 ? (
               <div className="cfg-empty">主表暂无可带出的字段</div>
             ) : (
-              renderMappingRows(mainTargets, mainGroups, 'hop1', '合同', doc.main, (next) =>
-                onChange(updateDoc(config, { main: next })),
-                {
-                  targetTableId: config.tableId,
-                  sourceTableIdOf: (s: DocSource) =>
-                    s === 'main' ? config.tableId : s === 'hop1' ? contractTableId : customerTableId,
-                },
-              )
+              <>
+                {renderMappingRows(mainTargets, mainGroups, 'hop1', '合同', doc.main, (next) =>
+                  onChange(updateDoc(config, { main: next })),
+                  {
+                    targetTableId: config.tableId,
+                    sourceTableIdOf: (s: DocSource) =>
+                      s === 'main' ? config.tableId : s === 'hop1' ? contractTableId : customerTableId,
+                  },
+                )}
+                {(() => {
+                  const mapped = (doc.main?.items ?? []).filter((it) => it.valueMap?.length);
+                  if (!mapped.length) return null;
+                  return (
+                    <div className="cfg-hint" style={{ marginTop: 6 }}>
+                      已配置值映射：
+                      {mapped
+                        .map((it) => {
+                          const toName = mainTargets.find((t) => t.id === it.to)?.name ?? it.to;
+                          return `${toName}（${it.valueMap!.length} 项）`;
+                        })
+                        .join('；')}
+                    </div>
+                  );
+                })()}
+              </>
             )}
           </div>
 
