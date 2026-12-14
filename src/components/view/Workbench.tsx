@@ -52,6 +52,38 @@ function isDateType(t?: number): boolean {
   return t === FT.DateTime || t === FT.CreatedTime || t === FT.ModifiedTime;
 }
 
+/** 前端兜底排序可用的字段类型：单元格值能解析成数值/时间戳进行比较 */
+function isLocalSortableType(t?: number): boolean {
+  return isNumberType(t) || isDateType(t) || t === FT.AutoNumber;
+}
+
+/** 把单元格值解析成可比较的数值（时间戳/数字/日期文本），解析不了返回 null */
+function sortableNumber(v: unknown): number | null {
+  if (typeof v === 'number') return Number.isFinite(v) ? v : null;
+  if (typeof v === 'string' && v.trim()) {
+    const n = Number(v);
+    if (Number.isFinite(n)) return n;
+    const t = new Date(v).getTime();
+    return Number.isNaN(t) ? null : t;
+  }
+  return null;
+}
+
+/**
+ * 本地兜底排序：宿主可能忽略 sort（尤其创建时间字段），这里对已加载记录按该字段再排一次，
+ * 保证首屏就是期望顺序；宿主已排序时结果相同，属幂等。空值固定排在末尾。
+ */
+function localSortRecords(rows: RecordRow[], fieldId: string, desc: boolean): RecordRow[] {
+  const keyed = rows.map((row, idx) => ({ row, idx, key: sortableNumber(row.fields[fieldId]) }));
+  keyed.sort((a, b) => {
+    if (a.key === null && b.key === null) return a.idx - b.idx;
+    if (a.key === null) return 1;
+    if (b.key === null) return -1;
+    return desc ? b.key - a.key : a.key - b.key;
+  });
+  return keyed.map((item) => item.row);
+}
+
 function operatorsFor(type?: number): Array<{ label: string; value: FilterItem['operator'] }> {
   if (isNumberType(type) || isDateType(type)) {
     return [
@@ -200,6 +232,8 @@ export function Workbench({ config }: Props) {
   /** 传给宿主的排序条件：空表示不排序，用视图默认顺序 */
   const sortItems = activeSortFieldId ? [{ fieldId: activeSortFieldId, desc: sortDesc }] : [];
   const sortKey = activeSortFieldId ? `${activeSortFieldId}:${sortDesc}` : '';
+  /** 当前排序字段是否可在前端兜底排序（数值/时间类）；是则对已加载记录本地再排一次 */
+  const canLocalSort = !!activeSortFieldId && isLocalSortableType(fieldMap.get(activeSortFieldId)?.type);
 
   // 1) 元信息
   useEffect(() => {
@@ -435,14 +469,20 @@ export function Workbench({ config }: Props) {
       const kept = fresh.slice(0, room);
       kept.forEach((r) => idsRef.current.add(r.recordId));
 
+      // 宿主若忽略 sort（例如创建时间），已加载记录按当前排序字段本地再排一次
+      const sorted = reset && canLocalSort ? localSortRecords(kept, activeSortFieldId, sortDesc) : kept;
+
       setListError('');
-      setRecords((prev) => (reset ? kept : [...prev, ...kept]));
+      setRecords((prev) => {
+        const merged = reset ? sorted : [...prev, ...kept];
+        return canLocalSort ? localSortRecords(merged, activeSortFieldId, sortDesc) : merged;
+      });
       setPageToken(res.pageToken);
       setHasMore(res.hasMore && idsRef.current.size < MAX_LOADED);
       setTotal(res.total);
       if (reset) {
         setSelectedId((prev) =>
-          kept.some((r) => r.recordId === prev) ? prev : kept[0]?.recordId ?? '',
+          sorted.some((r) => r.recordId === prev) ? prev : sorted[0]?.recordId ?? '',
         );
       }
     } catch (e) {
@@ -500,9 +540,10 @@ export function Workbench({ config }: Props) {
     getRecordById(tableId, recordId, userFieldIds)
       .then((row) => {
         idsRef.current.add(recordId);
-        setRecords((prev) =>
-          prev.some((r) => r.recordId === recordId) ? prev : [row, ...prev],
-        );
+        setRecords((prev) => {
+          const merged = prev.some((r) => r.recordId === recordId) ? prev : [row, ...prev];
+          return canLocalSort ? localSortRecords(merged, activeSortFieldId, sortDesc) : merged;
+        });
         openEdit(row);
       })
       .catch(() => {
@@ -544,11 +585,12 @@ export function Workbench({ config }: Props) {
       const row = await getRecordById(config.tableId, recordId, userFieldIds);
       // 新增的记录同步进去重集合，避免后续「加载更多」把它重复追加一次
       idsRef.current.add(recordId);
-      setRecords((prev) =>
-        prev.some((r) => r.recordId === recordId)
+      setRecords((prev) => {
+        const merged = prev.some((r) => r.recordId === recordId)
           ? prev.map((r) => (r.recordId === recordId ? row : r))
-          : [row, ...prev],
-      );
+          : [row, ...prev];
+        return canLocalSort ? localSortRecords(merged, activeSortFieldId, sortDesc) : merged;
+      });
       setSelectedId(recordId);
     } catch {
       void fetchPage(true);

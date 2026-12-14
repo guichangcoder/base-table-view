@@ -2482,13 +2482,15 @@ export function DocForm({
                               <FieldEditor
                                 field={field}
                                 value={
-                                  manual || editing
-                                    ? row.values[field.id]
-                                    : selectTargetValue(
-                                        inferred ?? '',
-                                        field,
-                                        optionsOf(config.tableId, field),
-                                      ).value
+                                  manual
+                                    ? row.overrides?.[field.id] ?? ''
+                                    : editing
+                                      ? row.values[field.id]
+                                      : selectTargetValue(
+                                          inferred ?? '',
+                                          field,
+                                          optionsOf(config.tableId, field),
+                                        ).value
                                 }
                                 onChange={(v) => setMainOverride(row.key, field.id, v)}
                                 options={optionsOf(config.tableId, field)}
