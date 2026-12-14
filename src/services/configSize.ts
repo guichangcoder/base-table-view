@@ -197,8 +197,10 @@ function compactLinkRule(r: LinkRule): LinkRule | undefined {
   };
   if (r.create?.enabled) {
     const fieldIds = Array.from(new Set((r.create.fieldIds ?? []).filter(Boolean)));
+    const requiredFieldIds = Array.from(new Set((r.create.requiredFieldIds ?? []).filter(Boolean)));
     const preset = (r.create.preset ?? []).filter((p) => !!p && !!p.to);
     out.create = { enabled: true, fieldIds };
+    if (requiredFieldIds.length) out.create.requiredFieldIds = requiredFieldIds;
     if (preset.length) out.create.preset = preset.map((p) => ({ to: p.to, fromDependency: true }));
   }
   return out;
@@ -233,6 +235,8 @@ function compactRelatedPickRule(r: RelatedPickRule): RelatedPickRule | undefined
   if (r.backLinkFieldId) out.backLinkFieldId = r.backLinkFieldId;
   const fields = Array.from(new Set((r.createFieldIds ?? []).filter(Boolean)));
   if (fields.length) out.createFieldIds = fields;
+  const required = Array.from(new Set((r.requiredFieldIds ?? []).filter(Boolean)));
+  if (required.length) out.requiredFieldIds = required;
   if (r.allowCreate) out.allowCreate = true;
   return out;
 }
@@ -485,6 +489,9 @@ function hydrateLinkRule(raw: unknown): LinkRule | undefined {
     out.create = {
       enabled: true,
       fieldIds: Array.isArray(r.create.fieldIds) ? r.create.fieldIds.map(String).filter(Boolean) : [],
+      ...(Array.isArray(r.create.requiredFieldIds) && r.create.requiredFieldIds.length
+        ? { requiredFieldIds: r.create.requiredFieldIds.map(String).filter(Boolean) }
+        : {}),
       ...(Array.isArray(r.create.preset) && r.create.preset.length
         ? { preset: r.create.preset.filter((p) => !!p?.to).map((p) => ({ to: String(p.to), fromDependency: true as const })) }
         : {}),
@@ -510,6 +517,10 @@ function hydrateRelatedPickRule(raw: unknown): RelatedPickRule | undefined {
     ? r.createFieldIds.map(String).filter(Boolean)
     : [];
   if (fields.length) out.createFieldIds = fields;
+  const required = Array.isArray(r.requiredFieldIds)
+    ? r.requiredFieldIds.map(String).filter(Boolean)
+    : [];
+  if (required.length) out.requiredFieldIds = required;
   if (r.allowCreate) out.allowCreate = true;
   return out;
 }

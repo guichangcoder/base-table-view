@@ -437,6 +437,8 @@ export function DocForm({
   const [draftForm, setDraftForm] = useState<DraftFormState | null>(null);
   const [draftFields, setDraftFields] = useState<FieldMetaLite[]>([]);
   const [draftValues, setDraftValues] = useState<Record<string, FormValue>>({});
+  /** 从当前子表行同名字段自动带出的弹窗字段 id（用于提示文案） */
+  const [draftInherited, setDraftInherited] = useState<string[]>([]);
   const [draftOptions, setDraftOptions] = useState<Record<string, SelectOptionLite[]>>({});
   const [draftUsers, setDraftUsers] = useState<Record<string, UserCandidate[]>>({});
   const [draftLoading, setDraftLoading] = useState(false);
@@ -445,6 +447,10 @@ export function DocForm({
   const pickRequested = useRef<Set<string>>(new Set());
   /** 文本字段选择「新建联系人」后引用的草稿：提交时确保落库 */
   const textDraftRefs = useRef<Record<string, string>>({});
+  /** 当前新建弹窗的必填字段：按规则配置，优先关联记录取值规则，其次级联关联规则新建策略 */
+  const draftRequiredIds = draftForm
+    ? draftForm.pick?.rule.requiredFieldIds ?? draftForm.rule?.create?.requiredFieldIds ?? []
+    : [];
 
   const fieldMap = useMemo(() => new Map(fields.map((f) => [f.id, f])), [fields]);
   const cfgMap = useMemo(() => new Map(config.fields.map((c) => [c.fieldId, c])), [config.fields]);
@@ -1163,6 +1169,50 @@ export function DocForm({
     return subValueOf(row, sub, field, resolved);
   };
 
+  /** 必填字段强制并入新建弹窗展示清单（保持勾选顺序、去重；排除回写/预置字段） */
+  const withRequiredFields = (
+    list: FieldMetaLite[],
+    all: FieldMetaLite[],
+    requiredIds: string[] | undefined,
+    exclude: Set<string>,
+  ): FieldMetaLite[] => {
+    if (!requiredIds?.length) return list;
+    const seen = new Set(list.map((f) => f.id));
+    const extra = requiredIds
+      .map((id) => all.find((f) => f.id === id))
+      .filter(
+        (f): f is FieldMetaLite =>
+          !!f && !seen.has(f.id) && !f.unsupported && isEditableType(f.type) && !exclude.has(f.id),
+      );
+    return extra.length ? [...list, ...extra] : list;
+  };
+
+  /**
+   * 同名字段带出：新建弹窗字段与当前子表行字段同名且同为文本类时，
+   * 用当前行有效值（含映射带出 / 手动改写）预填，用户可在弹窗内继续修改。
+   */
+  const inheritedPrefill = (
+    row: MainRowState,
+    subTableId: string | undefined,
+    subKey: string | undefined,
+    tableFields: FieldMetaLite[],
+  ): Record<string, FormValue> => {
+    if (!subTableId || !subKey) return {};
+    const sub = (row.subs[subTableId] ?? []).find((s) => s.key === subKey);
+    const sm = meta?.subMetas.find((m) => m.tableId === subTableId);
+    if (!sub || !sm) return {};
+    const out: Record<string, FormValue> = {};
+    tableFields.forEach((df) => {
+      if (!isTextType(df.type)) return;
+      const sf = sm.fields.find((f) => f.name.trim() === df.name.trim() && isTextType(f.type));
+      if (!sf) return;
+      const v = subFieldValue(row, sub, sf, subResolved.get(subTableId)?.get(sf.id)).value;
+      if (v === undefined || v === null || String(v).trim() === '') return;
+      out[df.id] = v;
+    });
+    return out;
+  };
+
   /** 人员来源规则的筛选值：主表行条件字段的关联记录 id（取第一个） */
   const mainRuleValueOf = (row: MainRowState, rule?: UserFieldRule): string => {
     if (!rule?.filterFieldId || !rule.filterValueFieldId) return '';
@@ -1277,19 +1327,26 @@ export function DocForm({
     });
     setDraftFields([]);
     setDraftValues({});
+    setDraftInherited([]);
     setDraftOptions({});
     setDraftUsers({});
     setDraftLoading(true);
     try {
       const all = await listFieldsCached(field.linkTableId);
       const presetTo = new Set((create.preset ?? []).map((p) => p.to));
-      const fields = create.fieldIds
+      const picked = create.fieldIds
         .map((id) => all.find((f) => f.id === id))
         .filter(
           (f): f is FieldMetaLite =>
             !!f && !f.unsupported && isEditableType(f.type) && !presetTo.has(f.id),
         );
+      // 必填字段即使没勾选「新建字段」也要展示，否则无法满足校验
+      const fields = withRequiredFields(picked, all, create.requiredFieldIds, presetTo);
+      // 同名字段自动带出：当前行已有的职务 / 联系电话 / 邮箱等直接预填
+      const inherited = inheritedPrefill(row, sm.tableId, sub.key, fields);
       setDraftFields(fields);
+      setDraftValues(inherited);
+      setDraftInherited(Object.keys(inherited));
       const opts: Record<string, SelectOptionLite[]> = {};
       const usrs: Record<string, UserCandidate[]> = {};
       await Promise.all(
@@ -1340,6 +1397,7 @@ export function DocForm({
     });
     setDraftFields([]);
     setDraftValues({});
+    setDraftInherited([]);
     setDraftOptions({});
     setDraftUsers({});
     setDraftLoading(true);
@@ -1358,12 +1416,19 @@ export function DocForm({
               (f) => isEditableType(f.type) && !f.isButton && f.id !== backLinkFieldId,
             )
             .map((f) => f.id);
-      const fields = createIds
-        .map((id) => all.find((f) => f.id === id))
-        .filter(
-          (f): f is FieldMetaLite =>
-            !!f && isEditableType(f.type) && f.id !== backLinkFieldId,
-        );
+      const fields = withRequiredFields(
+        createIds
+          .map((id) => all.find((f) => f.id === id))
+          .filter(
+            (f): f is FieldMetaLite =>
+              !!f && isEditableType(f.type) && f.id !== backLinkFieldId,
+          ),
+        all,
+        rule.requiredFieldIds,
+        new Set(backLinkFieldId ? [backLinkFieldId] : []),
+      );
+      // 同名字段自动带出：当前行已有的职务 / 联系电话 / 邮箱等直接预填
+      const inherited = inheritedPrefill(row, subTableId, subKey, fields);
       // 目标表没有回写字段时，改为新建后更新客户档案的反向关联字段
       const existing = extractLinkIds(row.sourceData?.hop2?.[rule.sourceFieldId]).filter(
         (id) => !!id && !id.startsWith(TEMP_PREFIX),
@@ -1386,6 +1451,8 @@ export function DocForm({
           : prev,
       );
       setDraftFields(fields);
+      setDraftValues(inherited);
+      setDraftInherited(Object.keys(inherited));
       const opts: Record<string, SelectOptionLite[]> = {};
       const usrs: Record<string, UserCandidate[]> = {};
       await Promise.all(
@@ -1423,6 +1490,18 @@ export function DocForm({
       customerRecordId,
       linkBack,
     } = draftForm;
+
+    // 先校验规则里配置的必填字段；回写客户的关联字段不在弹窗内，找不到即跳过
+    const requiredIds = (pick?.rule.requiredFieldIds ?? rule?.create?.requiredFieldIds ?? []).filter(
+      Boolean,
+    );
+    const missingRequired = requiredIds
+      .map((id) => draftFields.find((f) => f.id === id))
+      .find((f): f is FieldMetaLite => !!f && isBlank(draftValues[f.id]));
+    if (missingRequired) {
+      Toast.error(`请填写「${missingRequired.name}」`);
+      return;
+    }
 
     const labelField =
       draftFields.find((f) => f.isPrimary) ??
@@ -2612,7 +2691,8 @@ export function DocForm({
           {draftForm ? (
             <div>
               <div className="cfg-hint" style={{ marginBottom: 12 }}>
-                新建记录不会立即写入数据表，提交单据时统一创建，并自动关联当前客户。
+                新建记录不会立即写入数据表，提交单据时统一创建，并自动关联当前客户（无需填写客户字段）。
+                {draftRequiredIds.length ? ' 带 * 的为必填项。' : ''}
               </div>
               {draftLoading ? (
                 <div className="doc-loading">
@@ -2622,7 +2702,12 @@ export function DocForm({
                 <>
                   {draftFields.map((f) => (
                     <div className="form-item" key={f.id}>
-                      <label className="form-label">{f.name}</label>
+                      <label className="form-label">
+                        {f.name}
+                        {draftRequiredIds.includes(f.id) ? (
+                          <i className="field-required">*</i>
+                        ) : null}
+                      </label>
                       <FieldEditor
                         field={f}
                         value={draftValues[f.id]}
@@ -2635,6 +2720,9 @@ export function DocForm({
                         label={f.name}
                         dateDisplay={cfgMap.get(f.id)?.dateDisplay}
                       />
+                      {draftInherited.includes(f.id) ? (
+                        <div className="cfg-hint">已从当前行带出，可修改</div>
+                      ) : null}
                     </div>
                   ))}
                   {!draftFields.length ? (

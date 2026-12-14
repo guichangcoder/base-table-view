@@ -1548,6 +1548,34 @@ export function DocSection({ config, fields, tables, onChange }: Props) {
                                         />
                                       </div>
                                     ) : null}
+                                    {rule.create?.enabled ? (
+                                      <div className="doc-cfg-row">
+                                        <span className="doc-cfg-label">必填字段</span>
+                                        <Select
+                                          multiple
+                                          filter
+                                          size="small"
+                                          className="doc-cfg-input"
+                                          maxTagCount={4}
+                                          value={rule.create.requiredFieldIds ?? []}
+                                          placeholder="新建弹窗必填校验字段"
+                                          optionList={createOptions.map((f) => ({
+                                            label: f.name,
+                                            value: f.id,
+                                          }))}
+                                          onChange={(v) =>
+                                            updateRule(sub.tableId, lf.id, {
+                                              create: {
+                                                ...rule.create!,
+                                                requiredFieldIds: Array.isArray(v)
+                                                  ? v.map(String)
+                                                  : [],
+                                              },
+                                            })
+                                          }
+                                        />
+                                      </div>
+                                    ) : null}
                                   </>
                                 ) : null}
                               </div>
@@ -1725,6 +1753,7 @@ export function DocSection({ config, fields, tables, onChange }: Props) {
                               sourceTableId: '',
                               backLinkFieldId: undefined,
                               createFieldIds: [],
+                              requiredFieldIds: [],
                             })
                           }
                         />
@@ -1755,6 +1784,7 @@ export function DocSection({ config, fields, tables, onChange }: Props) {
                               sourceTableId: sourceField?.linkTableId ?? '',
                               backLinkFieldId: undefined,
                               createFieldIds: [],
+                              requiredFieldIds: [],
                             });
                           }}
                         />
@@ -1776,7 +1806,7 @@ export function DocSection({ config, fields, tables, onChange }: Props) {
                             onChange={(v) =>
                               updatePickRule(idx, {
                                 allowCreate: !!v,
-                                ...(v ? {} : { createFieldIds: [] }),
+                                ...(v ? {} : { createFieldIds: [], requiredFieldIds: [] }),
                               })
                             }
                           />
@@ -1805,6 +1835,19 @@ export function DocSection({ config, fields, tables, onChange }: Props) {
                                 onChange={(v) =>
                                   updatePickRule(idx, {
                                     createFieldIds: (Array.isArray(v) ? v : []).map(String),
+                                  })
+                                }
+                              />
+                              <Select
+                                size="small"
+                                multiple
+                                className="pick-rule-create-fields"
+                                value={rule.requiredFieldIds ?? []}
+                                placeholder="新建弹窗必填字段"
+                                optionList={createOptions}
+                                onChange={(v) =>
+                                  updatePickRule(idx, {
+                                    requiredFieldIds: (Array.isArray(v) ? v : []).map(String),
                                   })
                                 }
                               />

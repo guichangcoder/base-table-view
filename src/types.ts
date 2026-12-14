@@ -179,6 +179,8 @@ export interface LinkRuleCreate {
   enabled: boolean;
   /** 新建弹窗展示的目标表字段 id（勾选关键字段） */
   fieldIds: string[];
+  /** 新建弹窗必填字段 id（提交时逐项校验） */
+  requiredFieldIds?: string[];
   /** 创建时自动把依赖值写入目标表关联字段，如 所属客户 ← 客户名称 */
   preset?: Array<{ to: string; fromDependency: true }>;
 }
@@ -218,6 +220,8 @@ export interface RelatedPickRule {
   backLinkFieldId?: string;
   /** 新建弹窗可由管理员勾选的字段 id */
   createFieldIds?: string[];
+  /** 新建弹窗必填字段 id（提交时逐项校验，未勾选为可填字段也会展示） */
+  requiredFieldIds?: string[];
   /** 是否允许在表单内新建候选记录 */
   allowCreate?: boolean;
 }
