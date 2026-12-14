@@ -307,7 +307,8 @@ export function RecordForm({ open, mode, config, fields, record, saving, onCance
         linkSearchFieldIds={linkSearchFieldIdsOf(field)}
         recordId={mode === 'edit' ? record?.recordId : undefined}
         label={fieldLabel(field, cfg)}
-        fallbackText={formatCellValue(record ? displayCell(record, field.id) : undefined, field)}
+        dateDisplay={cfg?.dateDisplay}
+        fallbackText={formatCellValue(record ? displayCell(record, field.id) : undefined, field, cfg?.dateDisplay)}
       />
     );
   };

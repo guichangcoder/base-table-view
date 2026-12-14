@@ -514,9 +514,13 @@ export function Workbench({ config }: Props) {
 
   const selected = records.find((r) => r.recordId === selectedId) ?? null;
 
+  /** 日期精度按字段配置（列表摘要与标题同步） */
+  const dateModeOf = (fieldId: string | undefined) =>
+    fieldId ? config.fields.find((c) => c.fieldId === fieldId)?.dateDisplay : undefined;
+
   const titleOf = (row: RecordRow): string => {
     const field = primaryId ? fieldMap.get(primaryId) : undefined;
-    const text = formatCellValue(displayCell(row, primaryId), field);
+    const text = formatCellValue(displayCell(row, primaryId), field, dateModeOf(primaryId));
     return text || '未命名记录';
   };
 
@@ -528,7 +532,7 @@ export function Workbench({ config }: Props) {
     return ids
       .map((id) => {
         const f = fieldMap.get(id);
-        return f ? formatCellValue(displayCell(row, id), f) : '';
+        return f ? formatCellValue(displayCell(row, id), f, dateModeOf(id)) : '';
       })
       .filter(Boolean)
       .join(' · ');

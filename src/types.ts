@@ -77,6 +77,8 @@ export interface FieldConfig {
    * （对齐工作流「发送 HTTP 请求」节点；旧版的 webhookUrl 读取时会自动升级成 POST + 自动全集）。
    */
   http?: ButtonHttpConfig;
+  /** 日期字段显示精度：date = 仅年月日；datetime = 年月日 时:分；未配置保持原「零点省略时分」 */
+  dateDisplay?: 'date' | 'datetime';
 }
 
 /** 分组配置 */
@@ -119,6 +121,11 @@ export interface DocMapItem {
   src: DocSource;
   /** 来源字段 id（空串 = 不带出） */
   from?: string;
+  /**
+   * 选项值映射：来源选项名 → 目标选项名（跨表选项 id 不同，故按名称存储，运行时再匹配目标选项 id）。
+   * 仅对「单选 / 多选 → 单选 / 多选」生效；未命中的来源值按原同名匹配处理。
+   */
+  valueMap?: Array<{ from: string; to: string }>;
 }
 
 /** 目标字段 → 来源字段 的映射（缺省按同名字段自动匹配默认来源） */

@@ -149,6 +149,25 @@ export function FieldSection({ config, fields, onChange }: Props) {
                   placeholder={field.name}
                   onChange={(v) => patch(field.id, { label: v.trim() ? v : undefined })}
                 />
+                {field.type === FT.DateTime ? (
+                  <Select
+                    size="small"
+                    disabled={rowDisabled}
+                    value={cfg?.dateDisplay ?? 'auto'}
+                    style={{ marginTop: 4, width: '100%' }}
+                    optionList={[
+                      { label: '日期显示：跟随数据表', value: 'auto' },
+                      { label: '仅年月日', value: 'date' },
+                      { label: '年月日 时:分', value: 'datetime' },
+                    ]}
+                    onChange={(v) =>
+                      patch(field.id, {
+                        dateDisplay:
+                          v === 'date' || v === 'datetime' ? (v as 'date' | 'datetime') : undefined,
+                      })
+                    }
+                  />
+                ) : null}
               </div>
               <div>
                 <Checkbox

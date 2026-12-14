@@ -1708,6 +1708,30 @@ p.cfg-hint {
   border-bottom: 1px dashed var(--c-border-weak);
 }
 
+/* 带出选项值映射弹窗 */
+.value-map-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 0;
+}
+
+.value-map-from {
+  flex: 0 0 42%;
+  font-size: 13px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.value-map-arrow {
+  color: var(--semi-color-text-2);
+}
+
+.value-map-to {
+  flex: 1;
+}
+
 .pick-rule-line {
   display: flex;
   align-items: center;

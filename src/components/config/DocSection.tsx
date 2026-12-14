@@ -1,6 +1,6 @@
 import { Fragment, useEffect, useMemo, useState } from 'react';
 import type { DragEvent } from 'react';
-import { Button, Input, Select, Spin, Switch, Tag, Toast } from '@douyinfe/semi-ui';
+import { Button, Input, Modal, Select, Spin, Switch, Tag, Toast } from '@douyinfe/semi-ui';
 import { FieldType } from '@lark-base-open/js-sdk';
 import type {
   DocMapping,
@@ -14,7 +14,7 @@ import type {
   UserFieldRule,
 } from '../../types';
 import { emptyDocConfig, updateDoc } from '../../utils/configOps';
-import { isEditableType, isLinkType, isReadonlyType, isSearchableType, listFields } from '../../services/baseService';
+import { isEditableType, isLinkType, isReadonlyType, isSearchableType, listFields, listSelectOptions, type SelectOptionLite } from '../../services/baseService';
 
 const FT = FieldType as any;
 
@@ -72,6 +72,25 @@ function currentSource(mapping: DocMapping | undefined, targetId: string): strin
   return item.from ? `${item.src}|${item.from}` : NONE;
 }
 
+/** 写入选项值映射：保留来源字段，同时写入 来源选项名 → 目标选项名 */
+function withValueMap(
+  mapping: DocMapping | undefined,
+  targetId: string,
+  src: DocSource,
+  from: string,
+  rows: Array<{ from: string; to: string }>,
+): DocMapping {
+  const items = (mapping?.items ?? []).filter((it) => it.to !== targetId);
+  const clean = rows.filter((r) => r.from.trim() !== '' && r.to.trim() !== '');
+  items.push({
+    to: targetId,
+    src,
+    from,
+    ...(clean.length ? { valueMap: clean.map((r) => ({ from: r.from.trim(), to: r.to.trim() })) } : {}),
+  });
+  return { items };
+}
+
 /** 可带出的来源字段：含查找引用 / 公式等只读字段与关联字段（取其展示文本），排除按钮 */
 function sourceCandidates(list: FieldMetaLite[], excludeId?: string): FieldMetaLite[] {
   return list.filter(
@@ -120,6 +139,14 @@ export function DocSection({ config, fields, tables, onChange }: Props) {
   const [pickTableFields, setPickTableFields] = useState<Record<string, FieldMetaLite[]>>({});
   /** 人员字段来源表字段：tableId → 字段元信息 */
   const [userSourceFieldMap, setUserSourceFieldMap] = useState<Record<string, FieldMetaLite[]>>({});
+  /** 值映射弹窗：来源选项 → 目标选项（仅单选/多选 → 单选/多选） */
+  const [mapEdit, setMapEdit] = useState<{
+    target: FieldMetaLite;
+    targetOptions: SelectOptionLite[];
+    sourceOptions: SelectOptionLite[];
+    rows: Array<{ from: string; to: string }>;
+    apply: (rows: Array<{ from: string; to: string }>) => void;
+  } | null>(null);
   const [loading, setLoading] = useState(false);
   /** 子表字段拖拽排序状态 */
   const [subDrag, setSubDrag] = useState<SubDragState | null>(null);
@@ -638,6 +665,40 @@ export function DocSection({ config, fields, tables, onChange }: Props) {
     { src: 'hop2', label: '客户', fields: hop2Sources },
   ];
 
+  /** 打开值映射弹窗：按来源字段选项逐项指定目标选项 */
+  const openValueMap = async (opt: {
+    target: FieldMetaLite;
+    targetTableId: string | undefined;
+    sourceTableId: string | undefined;
+    /** 来源字段 id：用于读取它的原生选项 */
+    valueMapSourceFieldId: string;
+    valueMap: Array<{ from: string; to: string }>;
+    apply: (rows: Array<{ from: string; to: string }>) => void;
+  }) => {
+    if (!opt.targetTableId || !opt.sourceTableId) {
+      Toast.warning('来源表读取不到，暂时无法配置值映射');
+      return;
+    }
+    try {
+      const [targetOptions, sourceOptions] = await Promise.all([
+        listSelectOptions(opt.targetTableId, opt.target.id),
+        listSelectOptions(opt.sourceTableId, opt.valueMapSourceFieldId),
+      ]);
+      setMapEdit({
+        target: opt.target,
+        targetOptions,
+        sourceOptions,
+        rows: sourceOptions.map((o) => ({
+          from: o.name,
+          to: opt.valueMap.find((m) => m.from === o.name)?.to ?? '',
+        })),
+        apply: opt.apply,
+      });
+    } catch (e) {
+      Toast.error(`读取选项失败：${String((e as Error)?.message ?? e)}`);
+    }
+  };
+
   const renderMappingRows = (
     targets: FieldMetaLite[],
     groups: SourceGroup[],
@@ -645,6 +706,10 @@ export function DocSection({ config, fields, tables, onChange }: Props) {
     defaultLabel: string,
     mapping: DocMapping | undefined,
     onMapping: (next: DocMapping) => void,
+    enableValueMap?: {
+      targetTableId: string | undefined;
+      sourceTableIdOf: (src: DocSource) => string | undefined;
+    },
   ) =>
     targets.map((target) => {
       // 关联目标只能由关联来源写入（写入的是关联记录），且关联的数据表要一致，避免配了不生效
@@ -659,6 +724,23 @@ export function DocSection({ config, fields, tables, onChange }: Props) {
           : list;
       const defaultFields = pickSources(groups.find((g) => g.src === defaultSrc)?.fields ?? []);
       const sameName = defaultFields.find((f) => f.name === target.name);
+      // 当前生效的来源字段（用于判断是否可配合值映射）与已有映射
+      const cur = currentSource(mapping, target.id);
+      const srcOf: DocSource = cur !== AUTO && cur !== NONE && isSource(cur.split('|')[0])
+        ? (cur.split('|')[0] as DocSource)
+        : defaultSrc;
+      const srcField =
+        cur === AUTO
+          ? sameName
+          : cur === NONE
+            ? undefined
+            : groups.find((g) => g.src === srcOf)?.fields.find((x) => x.id === cur.split('|')[1]);
+      const valueMap = mapping?.items?.find((it) => it.to === target.id)?.valueMap ?? [];
+      const selectPair =
+        !!enableValueMap &&
+        (target.type === FT.SingleSelect || target.type === FT.MultiSelect) &&
+        !!srcField &&
+        (srcField.type === FT.SingleSelect || srcField.type === FT.MultiSelect);
       return (
         <div className="doc-map-row" key={target.id}>
           <span className="doc-map-target" title={linkTarget ? `${target.name}（关联字段）` : target.name}>
@@ -685,6 +767,25 @@ export function DocSection({ config, fields, tables, onChange }: Props) {
             ]}
             onChange={(v) => onMapping(setMapping(mapping, target.id, String(v ?? AUTO), defaultSrc))}
           />
+          {selectPair && srcField ? (
+            <Button
+              size="small"
+              theme="borderless"
+              onClick={() =>
+                openValueMap({
+                  target,
+                  targetTableId: enableValueMap!.targetTableId,
+                  sourceTableId: enableValueMap!.sourceTableIdOf(srcOf),
+                  valueMapSourceFieldId: srcField.id,
+                  valueMap,
+                  apply: (rows) =>
+                    onMapping(withValueMap(mapping, target.id, srcOf, srcField.id, rows)),
+                })
+              }
+            >
+              值映射{valueMap.length ? `（${valueMap.length}）` : ''}
+            </Button>
+          ) : null}
         </div>
       );
     });
@@ -778,6 +879,11 @@ export function DocSection({ config, fields, tables, onChange }: Props) {
             ) : (
               renderMappingRows(mainTargets, mainGroups, 'hop1', '合同', doc.main, (next) =>
                 onChange(updateDoc(config, { main: next })),
+                {
+                  targetTableId: config.tableId,
+                  sourceTableIdOf: (s: DocSource) =>
+                    s === 'main' ? config.tableId : s === 'hop1' ? contractTableId : customerTableId,
+                },
               )
             )}
           </div>
@@ -1417,6 +1523,57 @@ export function DocSection({ config, fields, tables, onChange }: Props) {
           </div>
         </>
       )}
+
+      <Modal
+        title={`值映射：${mapEdit?.target.name ?? ''}`}
+        visible={!!mapEdit}
+        width={520}
+        okText="保存映射"
+        cancelText="取消"
+        onCancel={() => setMapEdit(null)}
+        onOk={() => {
+          if (!mapEdit) return;
+          mapEdit.apply(mapEdit.rows);
+          setMapEdit(null);
+        }}
+      >
+        {mapEdit ? (
+          <div className="value-map">
+            <p className="cfg-hint">
+              左侧是来源字段的选项，右侧选择要写入的目标选项；留空表示不映射（仍按同名匹配）。
+              未在列表中的来源值不会被改写。
+            </p>
+            {mapEdit.sourceOptions.length ? (
+              mapEdit.sourceOptions.map((o, i) => (
+                <div className="value-map-row" key={o.id}>
+                  <span className="value-map-from" title={o.name}>
+                    {o.name}
+                  </span>
+                  <span className="value-map-arrow">→</span>
+                  <Select
+                    size="small"
+                    className="value-map-to"
+                    value={mapEdit.rows[i]?.to ?? ''}
+                    placeholder="不映射"
+                    optionList={mapEdit.targetOptions.map((t) => ({ label: t.name, value: t.name }))}
+                    onChange={(v) =>
+                      setMapEdit((prev) => {
+                        if (!prev) return prev;
+                        const rows = prev.rows.map((r, idx) =>
+                          idx === i ? { ...r, to: String(v ?? '') } : r,
+                        );
+                        return { ...prev, rows };
+                      })
+                    }
+                  />
+                </div>
+              ))
+            ) : (
+              <div className="cfg-empty">来源字段读不到单选 / 多选选项，暂时无法配置值映射</div>
+            )}
+          </div>
+        ) : null}
+      </Modal>
     </section>
   );
 }

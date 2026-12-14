@@ -86,11 +86,14 @@ function SubTableBlock({
   sub,
   recordId,
   childIds,
+  dateModeOf,
 }: {
   sub: DocSubConfig;
   recordId: string;
   /** 主表记录反向关联字段里的子记录 id；undefined 表示主表没有指向子表的关联字段 */
   childIds?: string[];
+  /** 日期字段显示精度（按字段配置） */
+  dateModeOf?: (fieldId: string) => 'date' | 'datetime' | undefined;
 }) {
   const [cols, setCols] = useState<FieldMetaLite[]>([]);
   const [rows, setRows] = useState<RecordRow[]>([]);
@@ -236,7 +239,7 @@ function SubTableBlock({
                           .map((id) => linkLabels[c.id]?.[id])
                           .filter(Boolean)
                           .join('、')
-                      : formatCellValue(raw, c);
+                      : formatCellValue(raw, c, dateModeOf?.(c.id));
                     return (
                       <td key={c.id} title={text}>
                         {isAttach ? (
@@ -340,7 +343,7 @@ export function RecordDetail({ config, fields, record, pending, onButtonTriggere
                 const field = fieldMap.get(id);
                 if (!field) return null;
                 const cfg = cfgMap.get(id);
-                const text = formatCellValue(displayCell(record, id), field);
+                const text = formatCellValue(displayCell(record, id), field, cfg?.dateDisplay);
                 const isAttach = field.type === FieldType.Attachment;
                 const attachItems = isAttach
                   ? (toFormValue(record.fields[id], field) as AttachmentValue[])
@@ -404,6 +407,7 @@ export function RecordDetail({ config, fields, record, pending, onButtonTriggere
           sub={sub}
           recordId={record.recordId}
           childIds={childIdsFromMain(record, fields, sub.tableId)}
+          dateModeOf={(fid) => cfgMap.get(fid)?.dateDisplay}
         />
       ))}
     </div>

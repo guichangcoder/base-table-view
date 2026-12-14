@@ -175,14 +175,31 @@ function errMsg(e: unknown): string {
   return String((e as Error)?.message ?? e);
 }
 
-/** 带出字段的展示文本：选项类字段先按来源值归一成名称，其它按原始单元格值渲染 */
-function autoText(raw: unknown, field: FieldMetaLite, options: SelectOptionLite[]): string {
+/** 选项值映射：按来源选项名替换为目标选项名；未命中的保持原文本 */
+function mapValueTexts(
+  texts: string[],
+  valueMap?: Array<{ from: string; to: string }>,
+): string[] {
+  if (!valueMap?.length) return texts;
+  return texts.map((t) => valueMap.find((m) => m.from === t)?.to ?? t);
+}
+
+/** 带出字段的展示文本：选项类字段先按来源值归一成名称（含值映射），其它按原始单元格值渲染 */
+function autoText(
+  raw: unknown,
+  field: FieldMetaLite,
+  options: SelectOptionLite[],
+  valueMap?: Array<{ from: string; to: string }>,
+  dateMode?: 'date' | 'datetime',
+): string {
   if (field.type === FT.SingleSelect || field.type === FT.MultiSelect) {
-    // 查找引用 / 多选来源可能是数组或对象，先取文本，再按目标选项 id 翻译成选项名
-    const names = cellTexts(raw).map((t) => options.find((o) => o.id === t)?.name ?? t);
+    // 查找引用 / 多选来源可能是数组或对象，先取文本（并按值映射换算），再翻译成选项名
+    const names = mapValueTexts(cellTexts(raw), valueMap).map(
+      (t) => options.find((o) => o.id === t)?.name ?? t,
+    );
     if (names.length) return names.join('、');
   }
-  return formatCellValue(raw, field);
+  return formatCellValue(raw, field, dateMode);
 }
 
 /** 表单值（可能来自主表/来源表）按目标字段渲染成展示文本 */
@@ -191,6 +208,7 @@ function displayText(
   field: FieldMetaLite,
   options: SelectOptionLite[],
   users: UserCandidate[],
+  dateMode?: 'date' | 'datetime',
 ): string {
   if (value === undefined || value === null || value === '') return '';
   const pick = (id: string) =>
@@ -204,9 +222,9 @@ function displayText(
       .filter(Boolean)
       .join('、');
   }
-  if (field.type === FT.DateTime) return formatDateTime(Number(value));
+  if (field.type === FT.DateTime) return formatDateTime(Number(value), dateMode);
   if (field.type === FT.Checkbox) return value === true ? '是' : '';
-  return formatCellValue(value, field) || String(value);
+  return formatCellValue(value, field, dateMode) || String(value);
 }
 
 /** 单选 / 多选目标值归一：把「名称」按目标选项映射成选项 id（关联来源带出的是展示文本） */
@@ -234,10 +252,11 @@ function selectTargetValue(
   raw: unknown,
   field: FieldMetaLite,
   options: SelectOptionLite[],
+  valueMap?: Array<{ from: string; to: string }>,
 ): { value: FormValue; unmatched: string[] } {
   const ids: string[] = [];
   const unmatched: string[] = [];
-  cellTexts(raw).forEach((text) => {
+  mapValueTexts(cellTexts(raw), valueMap).forEach((text) => {
     const hit = options.find((o) => o.name === text) ?? options.find((o) => o.id === text);
     if (hit) ids.push(hit.id);
     else unmatched.push(text);
@@ -1004,6 +1023,7 @@ export function DocForm({
       raw,
       field,
       optionsOf(config.tableId, field),
+      mainPairs.find((p) => p.to.id === field.id)?.valueMap,
     );
     const empty = Array.isArray(value) ? value.length === 0 : value === '';
     return { value: empty ? undefined : value, unmatched };
@@ -2087,6 +2107,7 @@ export function DocForm({
                               ruleValue={subRuleValueOf(row, sub, userRuleOf(sm.tableId, field.id))}
                               linkTableId={field.linkTableId}
                               recordId={sub.recordId}
+                              dateDisplay={cfgMap.get(field.id)?.dateDisplay}
                               label={fieldLabel(field, cfgMap.get(field.id))}
                               fallbackText={displayText(
                                 value,
@@ -2252,6 +2273,8 @@ export function DocForm({
                       );
                       const userRule = userRuleOf(config.tableId, field.id);
                       const mainResolved = mainPairs.find((p) => p.to.id === field.id);
+                      // 日期字段显示精度由字段配置决定
+                      const dateMode = cfg?.dateDisplay;
                       // 单选 / 多选目标：来源值有但目标选项里没有同名选项时不写入，这里给出可见提示（选项未加载完不提示）
                       const selectUnmatched =
                         auto &&
@@ -2261,6 +2284,7 @@ export function DocForm({
                               row.auto[field.id],
                               field,
                               optionsOf(config.tableId, field),
+                              mainResolved?.valueMap,
                             ).unmatched
                           : [];
                       return (
@@ -2277,13 +2301,20 @@ export function DocForm({
                           {locked ? (
                             <div className="form-readonly">
                               {auto
-                                ? autoText(row.auto[field.id], field, optionsOf(config.tableId, field)) || '—'
+                                ? autoText(
+                                    row.auto[field.id],
+                                    field,
+                                    optionsOf(config.tableId, field),
+                                    mainResolved?.valueMap,
+                                    dateMode,
+                                  ) || '—'
                                 : onlyFill
                                   ? displayText(
                                       row.values[field.id],
                                       field,
                                       optionsOf(config.tableId, field),
                                       userOptionsOf(config.tableId, field),
+                                      dateMode,
                                     ) || '—'
                                   : '—'}
                               <Tag size="small" color={auto ? 'green' : 'grey'}>
@@ -2324,6 +2355,7 @@ export function DocForm({
                               linkTableId={field.linkTableId}
                               recordId={editing ? record?.recordId : undefined}
                               label={fieldLabel(field, cfgMap.get(field.id))}
+                              dateDisplay={cfg?.dateDisplay}
                             />
                           )}
                         </div>
@@ -2410,6 +2442,7 @@ export function DocForm({
                         userOptions={draftUsers[f.id] ?? []}
                         linkTableId={f.linkTableId}
                         label={f.name}
+                        dateDisplay={cfgMap.get(f.id)?.dateDisplay}
                       />
                     </div>
                   ))}

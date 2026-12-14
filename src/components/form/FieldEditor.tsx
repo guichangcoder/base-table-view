@@ -37,6 +37,8 @@ interface Props {
   label?: string;
   /** 取不到关联表等场景下的兜底展示文本 */
   fallbackText?: string;
+  /** 日期字段显示精度：date = 仅年月日；datetime = 年月日 时:分 */
+  dateDisplay?: 'date' | 'datetime';
 }
 
 /** 人员字段：候选项引用其他数据表的人员字段，并按条件筛选 */
@@ -125,6 +127,7 @@ export function FieldEditor({
   linkSearchFieldIds,
   label,
   fallbackText,
+  dateDisplay,
 }: Props) {
   const v = value;
   const fileRef = useRef<HTMLInputElement | null>(null);
@@ -217,7 +220,7 @@ export function FieldEditor({
     case FT.DateTime:
       return (
         <DatePicker
-          type="dateTime"
+          type={dateDisplay === 'date' ? 'date' : 'dateTime'}
           style={{ width: '100%' }}
           value={typeof v === 'number' && v ? new Date(v) : undefined}
           onChange={(d: any) => onChange(d instanceof Date ? d.getTime() : '')}

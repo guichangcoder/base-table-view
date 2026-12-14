@@ -11,14 +11,16 @@ function pad(n: number): string {
   return n < 10 ? `0${n}` : String(n);
 }
 
-/** 毫秒时间戳 → YYYY-MM-DD HH:mm（零点省略时分） */
-export function formatDateTime(ms: number): string {
+/** 毫秒时间戳 → 展示文本。mode 缺省时保持原行为：零点省略时分 */
+export function formatDateTime(ms: number, mode?: 'date' | 'datetime'): string {
   if (!ms || typeof ms !== 'number') return '';
   const d = new Date(ms);
   if (Number.isNaN(d.getTime())) return '';
   const date = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+  if (mode === 'date') return date;
   const h = d.getHours();
   const m = d.getMinutes();
+  if (mode === 'datetime') return `${date} ${pad(h)}:${pad(m)}`;
   if (h === 0 && m === 0) return date;
   return `${date} ${pad(h)}:${pad(m)}`;
 }
@@ -122,8 +124,12 @@ function anyToText(value: unknown): string {
   return '';
 }
 
-/** 单元格值 → 展示文本 */
-export function formatCellValue(value: unknown, field?: FieldMetaLite): string {
+/** 单元格值 → 展示文本；dateMode 控制日期字段精度（未传保持原行为） */
+export function formatCellValue(
+  value: unknown,
+  field?: FieldMetaLite,
+  dateMode?: 'date' | 'datetime',
+): string {
   if (value === null || value === undefined) return '';
   const type = field?.type;
   switch (type) {
@@ -144,7 +150,7 @@ export function formatCellValue(value: unknown, field?: FieldMetaLite): string {
     case FT.DateTime:
     case FT.CreatedTime:
     case FT.ModifiedTime:
-      return typeof value === 'number' ? formatDateTime(value) : anyToText(value);
+      return typeof value === 'number' ? formatDateTime(value, dateMode) : anyToText(value);
     case FT.Checkbox:
       return value === true ? '是' : '';
     case FT.User:

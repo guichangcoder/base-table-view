@@ -145,6 +145,8 @@ export interface ResolvedMap {
   to: FieldMetaLite;
   src: DocSource;
   from: FieldMetaLite;
+  /** 选项值映射（来源选项名 → 目标选项名），仅单选/多选目标有效 */
+  valueMap?: Array<{ from: string; to: string }>;
 }
 
 /** 显式配置了来源但解析失败的目标字段（用于在表单/配置里明确提示，而不是静默不带出） */
@@ -239,7 +241,7 @@ export function resolveMappingDetailed(
         return;
       }
     }
-    pairs.push({ to, src, from });
+    pairs.push({ to, src, from, ...(item?.valueMap?.length ? { valueMap: item.valueMap } : {}) });
   });
   return { pairs, issues };
 }

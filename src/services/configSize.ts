@@ -104,6 +104,7 @@ function compactField(f: FieldConfig): FieldConfig {
   if (f.readonly) out.readonly = true;
   if (f.label && f.label.trim()) out.label = f.label.trim();
   if (f.asButton !== undefined) out.asButton = !!f.asButton;
+  if (f.dateDisplay === 'date' || f.dateDisplay === 'datetime') out.dateDisplay = f.dateDisplay;
   const http = compactHttp(f.http);
   if (http) out.http = http;
   if (f.emphasis) {
@@ -148,7 +149,19 @@ function compactMapping(m?: DocMapping): DocMapping | undefined {
   (m.items ?? []).forEach((it) => {
     if (!it || !it.to) return;
     const src: DocSource = isSource(it.src) ? it.src : 'hop1';
-    items.push(it.from ? { to: it.to, src, from: it.from } : { to: it.to, src });
+    // 选项值映射只保留双向都填了的项（按选项名称存储）
+    const valueMap = (it.valueMap ?? [])
+      .filter(
+        (m) =>
+          !!m &&
+          typeof m.from === 'string' &&
+          typeof m.to === 'string' &&
+          m.from.trim() !== '' &&
+          m.to.trim() !== '',
+      )
+      .map((m) => ({ from: m.from.trim(), to: m.to.trim() }));
+    const base = it.from ? { to: it.to, src, from: it.from } : { to: it.to, src };
+    items.push(valueMap.length ? { ...base, valueMap } : base);
   });
   return items.length ? { items } : undefined;
 }
@@ -343,12 +356,25 @@ function hydrateMapping(raw: unknown, legacySrc: DocSource): DocMapping | undefi
   if (!Array.isArray(r.items)) return hydrateLegacyMapping(raw, legacySrc);
   const items: DocMapItem[] = [];
   r.items.forEach((it) => {
-    const v = it as { to?: unknown; src?: unknown; from?: unknown };
+    const v = it as { to?: unknown; src?: unknown; from?: unknown; valueMap?: unknown };
     if (!v || typeof v !== 'object' || !v.to) return;
+    const valueMap = Array.isArray(v.valueMap)
+      ? v.valueMap
+          .filter(
+            (m): m is { from: string; to: string } =>
+              !!m &&
+              typeof (m as any).from === 'string' &&
+              typeof (m as any).to === 'string' &&
+              (m as any).from.trim() !== '' &&
+              (m as any).to.trim() !== '',
+          )
+          .map((m) => ({ from: m.from.trim(), to: m.to.trim() }))
+      : [];
     items.push({
       to: String(v.to),
       src: isSource(v.src) ? v.src : legacySrc,
       from: typeof v.from === 'string' ? v.from : '',
+      ...(valueMap.length ? { valueMap } : {}),
     });
   });
   return { items };
@@ -550,6 +576,10 @@ export function hydrateConfig(raw: unknown): PluginData {
               readonly: !!f.readonly,
               label: f.label ? String(f.label) : undefined,
               asButton: typeof f.asButton === 'boolean' ? f.asButton : undefined,
+              dateDisplay:
+                f.dateDisplay === 'date' || f.dateDisplay === 'datetime'
+                  ? f.dateDisplay
+                  : undefined,
               http: hydrateHttp(f.http, legacy),
               emphasis: f.emphasis && typeof f.emphasis === 'object' ? { ...f.emphasis } : undefined,
             };
