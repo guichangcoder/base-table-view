@@ -489,6 +489,10 @@ export function DocForm({
   const pickTargetMetaRef = useRef<
     Record<string, { fields: FieldMetaLite[]; options: Record<string, SelectOptionLite[]> }>
   >({});
+  /** 「自动带出后补跑选中后带出」的已处理签名，避免重复带出 */
+  const autoInheritDone = useRef<Set<string>>(new Set());
+  /** 自动带出执行器：定义在组件后段（依赖后置的辅助函数），运行期经此引用调用 */
+  const runAutoInheritRef = useRef<(() => void) | null>(null);
   /** 当前新建弹窗的必填字段：按规则配置，优先关联记录取值规则，其次级联关联规则新建策略 */
   const draftRequiredIds = draftForm
     ? draftForm.pick?.rule.requiredFieldIds ?? draftForm.rule?.create?.requiredFieldIds ?? []
@@ -865,6 +869,7 @@ export function DocForm({
     setDrafts({});
     textDraftRefs.current = {};
     pickRequested.current.clear();
+    autoInheritDone.current.clear();
     setPickCandidates({});
     setDraftForm(null);
     setRemovedSubs([]);
@@ -1037,6 +1042,13 @@ export function DocForm({
   }, [inferRules]);
   /** 已打印过未命中诊断的「目标字段|来源键」签名，避免重复渲染刷屏 */
   const inferMissLogRef = useRef<Set<string>>(new Set());
+
+  // 关联字段由来源「自动带出」后，补跑其 pick 规则配置的「选中后带出」字段（与手动点选一致）。
+  // 执行器 runAutoInheritRef 定义在组件后段（依赖后置辅助函数），此处仅负责触发。
+  useEffect(() => {
+    if (!open) return;
+    runAutoInheritRef.current?.();
+  }, [open, rows, meta, allPickRules, subResolved]);
 
   if (!open) return null;
 
@@ -1707,6 +1719,140 @@ export function DocForm({
     return subValueOf(row, sub, field, resolved);
   };
 
+  /**
+   * 关联字段由来源「自动带出」后，补跑其 pick 规则里的「选中后带出」字段：
+   * 与手动点选一致（写值 + 建 PickRef 参与回写），但只填空槽，不覆盖用户已填值。
+   */
+  const applyInheritAuto = async (
+    row: MainRowState,
+    field: FieldMetaLite,
+    rule: RelatedPickRule,
+    recordIds: string[],
+    subTableId?: string,
+    subKey?: string,
+  ) => {
+    const isSub = !!(subTableId && subKey);
+    const recordId = recordIds[0];
+    if (!recordId) return;
+    const mapping = (rule.inheritFields ?? []).filter((m) => m.to && m.from);
+    if (!mapping.length) return;
+    const sub = isSub
+      ? (row.subs[subTableId as string] ?? []).find((s) => s.key === subKey)
+      : undefined;
+    if (isSub && !sub) return;
+    const ownerTableId = subTableId ?? (config.tableId as string);
+    let recFields: Record<string, unknown> = {};
+    try {
+      const [rec] = await getRecordsByIds(rule.sourceTableId, [recordId]);
+      recFields = rec?.fields ?? {};
+    } catch {
+      recFields = {};
+    }
+    const filled: Array<{ to: string; from: string }> = [];
+    const nextValues: Record<string, FormValue> = {};
+    const base: Record<string, FormValue> = {};
+    mapping.forEach(({ to, from }) => {
+      const target = inheritTargetMeta(subTableId, to);
+      if (!target) return;
+      // 当前有效值（含 override / preset / 自动带出）：已有值则保留，只填空槽
+      const cur = sub
+        ? subFieldValue(row, sub, target, subResolved.get(subTableId as string)?.get(to)).value
+        : mainValueOf(row, target);
+      if (!isBlank(cur)) return;
+      const v = pickDocValueOf(recFields[from], target, ownerTableId);
+      if (isBlank(v)) return;
+      filled.push({ to, from });
+      nextValues[to] = v as FormValue;
+      base[to] = v as FormValue;
+    });
+    if (!filled.length) return;
+    const ref: PickRef = { tableId: rule.sourceTableId, recordId, inherit: filled, base };
+    setRows((prev) =>
+      prev.map((r) => {
+        if (r.key !== row.key) return r;
+        if (isSub) {
+          const tid = subTableId as string;
+          return {
+            ...r,
+            subs: {
+              ...r.subs,
+              [tid]: (r.subs[tid] ?? []).map((s) =>
+                s.key === subKey
+                  ? {
+                      ...s,
+                      values: { ...s.values, ...nextValues },
+                      pickRefs: { ...(s.pickRefs ?? {}), [field.id]: ref },
+                    }
+                  : s,
+              ),
+            },
+          };
+        }
+        return {
+          ...r,
+          values: { ...r.values, ...nextValues },
+          pickRefs: { ...(r.pickRefs ?? {}), [field.id]: ref },
+        };
+      }),
+    );
+  };
+
+  /** 「选中后带出」规则签名：用于自动带出去重 */
+  const inheritSigOf = (rule: RelatedPickRule): string =>
+    (rule.inheritFields ?? []).map((m) => `${m.to}:${m.from}`).join(',');
+
+  /**
+   * 扫描本行（主表 + 各子表行）中「由来源自动带出的关联字段」，
+   * 对其 pick 规则配置了「选中后带出」的，补跑一次带出（见 applyInheritAuto）。
+   * 每次表单变更后运行；用已处理签名去重，避免重复带出。仅新增态（derive）执行。
+   */
+  const runAutoInherit = () => {
+    if (!meta) return;
+    const done = autoInheritDone.current;
+    rows.forEach((row) => {
+      // 编辑态载入的历史值保持原样，不补跑
+      if (!row.derive) return;
+      allPickRules.forEach((rule) => {
+        if (!rule.inheritFields?.length) return;
+        if (rule.tableId === config.tableId) {
+          const field = fieldMap.get(rule.fieldId);
+          if (!field || !isLinkType(field.type)) return;
+          if (row.overrides?.[rule.fieldId] !== undefined) return;
+          const raw = row.auto[rule.fieldId];
+          if (raw === undefined) return;
+          const ids = toFormValue(raw, field);
+          const recordIds = (Array.isArray(ids) ? ids : [])
+            .map(String)
+            .filter((id) => !!id && !id.startsWith(TEMP_PREFIX));
+          if (!recordIds.length) return;
+          const sig = `${row.key}|${config.tableId}|main|${rule.fieldId}|${recordIds.join(',')}|${inheritSigOf(rule)}`;
+          if (done.has(sig)) return;
+          done.add(sig);
+          void applyInheritAuto(row, field, rule, recordIds);
+          return;
+        }
+        const sm = meta?.subMetas.find((m) => m.tableId === rule.tableId);
+        const field = sm?.fields.find((f) => f.id === rule.fieldId);
+        if (!field || !isLinkType(field.type)) return;
+        (row.subs[rule.tableId] ?? []).forEach((sub) => {
+          if (sub.overrides?.[rule.fieldId] !== undefined) return;
+          const resolved = subResolved.get(rule.tableId)?.get(rule.fieldId);
+          const { value, auto } = subFieldValue(row, sub, field, resolved);
+          if (!auto) return;
+          const recordIds = (Array.isArray(value) ? value : [])
+            .map(String)
+            .filter((id) => !!id && !id.startsWith(TEMP_PREFIX));
+          if (!recordIds.length) return;
+          const sig = `${row.key}|${rule.tableId}|${sub.key}|${rule.fieldId}|${recordIds.join(',')}|${inheritSigOf(rule)}`;
+          if (done.has(sig)) return;
+          done.add(sig);
+          void applyInheritAuto(row, field, rule, recordIds, rule.tableId, sub.key);
+        });
+      });
+    });
+  };
+  runAutoInheritRef.current = runAutoInherit;
+
   /** 必填字段强制并入新建弹窗展示清单（保持勾选顺序、去重；排除回写/预置字段） */
   const withRequiredFields = (
     list: FieldMetaLite[],
@@ -2192,6 +2338,8 @@ export function DocForm({
 
   /** 合同 / 客户变化：清理该行所有「关联记录取值」的手动选择与新建草稿引用 */
   const clearPickOverrides = (rowKey: string) => {
+    // 来源变化后允许按新来源重新补跑「自动带出」的「选中后带出」
+    autoInheritDone.current.clear();
     Object.keys(textDraftRefs.current).forEach((k) => {
       if (k.startsWith(`${rowKey}:`)) delete textDraftRefs.current[k];
     });
@@ -2207,6 +2355,12 @@ export function DocForm({
             delete overrides[x.fieldId];
             delete values[x.fieldId];
             delete pickRefs[x.fieldId];
+            // 「选中后带出」写入的目标字段随来源变化一并清空，回到按新来源重新带出
+            (x.inheritFields ?? []).forEach((m) => {
+              if (!m.to) return;
+              delete overrides[m.to];
+              delete values[m.to];
+            });
           });
         // 组合推断字段的手动值随合同/客户切换一起清空，回到按新合同重新推断
         inferRules
@@ -2228,6 +2382,12 @@ export function DocForm({
                   delete subOverrides[x.fieldId];
                   delete subValues[x.fieldId];
                   delete subPickRefs[x.fieldId];
+                  // 「选中后带出」写入的目标字段随来源变化一并清空
+                  (x.inheritFields ?? []).forEach((m) => {
+                    if (!m.to) return;
+                    delete subOverrides[m.to];
+                    delete subValues[m.to];
+                  });
                 });
               return { ...s, overrides: subOverrides, values: subValues, pickRefs: subPickRefs };
             }),

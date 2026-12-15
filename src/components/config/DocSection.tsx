@@ -1484,6 +1484,10 @@ export function DocSection({ config, fields, tables, onChange }: Props) {
                             const rule = (doc.linkRules ?? []).find(
                               (r) => r.tableId === sub.tableId && r.fieldId === lf.id,
                             );
+                            // 同一字段若已被「关联记录取值」显式接管，级联关联在运行时不会生效
+                            const takenOver = (doc.relatedPickRules ?? []).some(
+                              (r) => r.tableId === sub.tableId && r.fieldId === lf.id,
+                            );
                             const depOptions = subFields.filter(
                               (f) =>
                                 isLinkType(f.type) &&
@@ -1512,6 +1516,17 @@ export function DocSection({ config, fields, tables, onChange }: Props) {
                                   <strong>{lf.name}</strong>
                                   <span className="cfg-hint">候选项按本行客户过滤</span>
                                 </div>
+                                {takenOver ? (
+                                  <div
+                                    className="cfg-hint"
+                                    style={{
+                                      color: 'var(--semi-color-warning)',
+                                      padding: '0 0 4px',
+                                    }}
+                                  >
+                                    该字段已由下方「关联记录取值」接管，级联关联对其不再生效。
+                                  </div>
+                                ) : null}
                                 <div className="doc-cfg-row">
                                   <span className="doc-cfg-label">依赖字段</span>
                                   <Select
