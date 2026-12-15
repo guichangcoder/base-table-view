@@ -227,7 +227,7 @@ export interface RelatedPickRule {
   /**
    * 选中已有记录后自动带出的字段映射：来源记录字段 from → 单据字段 to。
    * 带出后可在单据上修改；改动则提交单据时覆盖写回来源记录对应字段。
-   * 仅对主表字段生效（to 为主表字段 id）。
+   * to 为规则所在表的字段 id：主表规则写主表字段，子表规则写该子表行的字段。
    */
   inheritFields?: Array<{ to: string; from: string }>;
 }

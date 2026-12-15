@@ -85,6 +85,8 @@ interface SubRowState {
   preset?: Record<string, FormValue>;
   /** 用户手动改写的值，优先级高于映射带出（如子表关联字段改选客户） */
   overrides?: Record<string, FormValue>;
+  /** 关联记录取值字段（子表字段 id）→ 选中记录引用（带出 / 回写用） */
+  pickRefs?: Record<string, PickRef>;
 }
 
 /** 「关联记录取值」字段选中记录后的行内引用：用于自动带出与改动回写 */
@@ -121,6 +123,19 @@ interface MainRowState {
   fillError: string;
   /** 子表 tableId → 行列表 */
   subs: Record<string, SubRowState[]>;
+}
+
+/** 一条关联记录带出引用及其所在表（主表 / 子表行）的取值与字段元信息 */
+interface PickRefEntry {
+  /** 规则所在表 id：主表为 config.tableId，子表为该子表 id */
+  ownerTableId: string;
+  /** 该表上关联记录取值字段 id */
+  fieldId: string;
+  ref: PickRef;
+  /** 取该表上某目标字段的当前表单值 */
+  valueOf: (to: string) => FormValue | undefined;
+  /** 该表上某目标字段的字段元信息 */
+  fieldOf: (to: string) => FieldMetaLite | undefined;
 }
 
 /** 表单内新建的关联记录草稿：提交单据时才真正落库 */
@@ -930,6 +945,33 @@ export function DocForm({
       }),
     );
 
+  /** 写入 / 清除子表行关联记录取值字段的行内引用（带出与回写用） */
+  const setSubPickRef = (
+    rowKey: string,
+    tableId: string,
+    subKey: string,
+    fieldId: string,
+    ref: PickRef | undefined,
+  ) =>
+    setRows((prev) =>
+      prev.map((r) => {
+        if (r.key !== rowKey) return r;
+        return {
+          ...r,
+          subs: {
+            ...r.subs,
+            [tableId]: (r.subs[tableId] ?? []).map((s) => {
+              if (s.key !== subKey) return s;
+              const pickRefs = { ...(s.pickRefs ?? {}) };
+              if (ref === undefined) delete pickRefs[fieldId];
+              else pickRefs[fieldId] = ref;
+              return { ...s, pickRefs };
+            }),
+          },
+        };
+      }),
+    );
+
   const inferRuleOf = (tableId: string | undefined, fieldId: string): DocInferRule | undefined =>
     inferRules.find((r) => r.tableId === tableId && r.fieldId === fieldId);
 
@@ -1149,10 +1191,14 @@ export function DocForm({
   };
 
   /** 来源记录字段原始值 → 单据目标字段的表单值（单选 / 多选按名称匹配目标选项） */
-  const pickDocValueOf = (raw: unknown, target: FieldMetaLite): FormValue | undefined => {
+  const pickDocValueOf = (
+    raw: unknown,
+    target: FieldMetaLite,
+    ownerTableId: string | undefined = config.tableId,
+  ): FormValue | undefined => {
     if (isEmptyValue(raw)) return undefined;
     if (target.type === FT.SingleSelect || target.type === FT.MultiSelect) {
-      const { value } = selectTargetValue(raw, target, optionsOf(config.tableId, target));
+      const { value } = selectTargetValue(raw, target, optionsOf(ownerTableId, target));
       const empty = Array.isArray(value) ? value.length === 0 : value === '';
       return empty ? undefined : value;
     }
@@ -1165,13 +1211,14 @@ export function DocForm({
     value: FormValue | undefined,
     fromField: FieldMetaLite,
     fromOptions: SelectOptionLite[],
+    ownerTableId: string | undefined = config.tableId,
   ): unknown | undefined => {
     if (value === undefined) return undefined;
     const text = displayText(
       value,
       toField,
-      optionsOf(config.tableId, toField),
-      userOptionsOf(config.tableId, toField),
+      optionsOf(ownerTableId, toField),
+      userOptionsOf(ownerTableId, toField),
     );
     if (isTextType(fromField.type)) return buildFieldValue(fromField.type, text, undefined);
     if (fromField.type === FT.Number || fromField.type === FT.Currency) {
@@ -1231,9 +1278,66 @@ export function DocForm({
     );
   };
 
-  /** 该单据字段是否由关联记录带出（用于表单上的带出标记） */
+  /** 该表（主表 / 子表行）的带出引用里是否有映射到该目标字段 */
+  const refsInheritTo = (refs: Record<string, PickRef> | undefined, fieldId: string): boolean =>
+    Object.values(refs ?? {}).some((r) => r.inherit.some((m) => m.to === fieldId));
+
+  /** 关联记录取值字段的行内引用：主表取 row.pickRefs，子表取对应子表行的 pickRefs */
+  const pickRefOf = (
+    row: MainRowState,
+    fieldId: string,
+    subTableId?: string,
+    subKey?: string,
+  ): PickRef | undefined =>
+    subTableId && subKey
+      ? (row.subs[subTableId] ?? []).find((s) => s.key === subKey)?.pickRefs?.[fieldId]
+      : row.pickRefs?.[fieldId];
+
+  /** 汇总一行内（主表 + 各子表行）的全部带出引用，供落库带出与回写复用 */
+  const collectPickRefEntries = (row: MainRowState): PickRefEntry[] => {
+    const out: PickRefEntry[] = [];
+    Object.entries(row.pickRefs ?? {}).forEach(([fieldId, ref]) => {
+      out.push({
+        ownerTableId: config.tableId as string,
+        fieldId,
+        ref,
+        valueOf: (to) => row.values[to],
+        fieldOf: (to) => fieldMap.get(to),
+      });
+    });
+    Object.entries(row.subs).forEach(([tableId, list]) => {
+      const sm = meta?.subMetas.find((m) => m.tableId === tableId);
+      list.forEach((sub) => {
+        Object.entries(sub.pickRefs ?? {}).forEach(([fieldId, ref]) => {
+          out.push({
+            ownerTableId: tableId,
+            fieldId,
+            ref,
+            valueOf: (to) => sub.values[to],
+            fieldOf: (to) => sm?.fields.find((f) => f.id === to),
+          });
+        });
+      });
+    });
+    return out;
+  };
+
+  /** 该行（主表 + 各子表行）是否引用了指定草稿临时 id */
+  const rowHasDraftRef = (row: MainRowState, tempId: string): boolean =>
+    collectPickRefEntries(row).some((e) => e.ref.tempId === tempId);
+
+  /** 该单据字段是否由关联记录带出（主表字段标记用） */
   const inheritedTargetOf = (row: MainRowState, fieldId: string): boolean =>
-    Object.values(row.pickRefs ?? {}).some((r) => r.inherit.some((m) => m.to === fieldId));
+    refsInheritTo(row.pickRefs, fieldId);
+
+  /** 规则所在表上目标字段的元信息：主表取 fieldMap，子表取该子表字段 */
+  const inheritTargetMeta = (
+    subTableId: string | undefined,
+    fieldId: string,
+  ): FieldMetaLite | undefined =>
+    subTableId
+      ? meta?.subMetas.find((m) => m.tableId === subTableId)?.fields.find((f) => f.id === fieldId)
+      : fieldMap.get(fieldId);
 
   /** 选中已有联系人：按规则带出字段并记录快照，供提交时比较是否改动以回写 */
   const applyInherit = async (
@@ -1241,12 +1345,17 @@ export function DocForm({
     field: FieldMetaLite,
     rule: RelatedPickRule,
     recordId: string,
+    subTableId?: string,
+    subKey?: string,
   ) => {
+    const isSub = !!(subTableId && subKey);
     const mapping = (rule.inheritFields ?? []).filter((m) => m.to && m.from);
     if (!mapping.length) {
-      setPickRef(row.key, field.id, undefined);
+      if (isSub) setSubPickRef(row.key, subTableId as string, subKey as string, field.id, undefined);
+      else setPickRef(row.key, field.id, undefined);
       return;
     }
+    const ownerTableId = subTableId ?? (config.tableId as string);
     let fields: Record<string, unknown> = {};
     try {
       const [rec] = await getRecordsByIds(rule.sourceTableId, [recordId]);
@@ -1257,40 +1366,58 @@ export function DocForm({
     const base: Record<string, FormValue> = {};
     const nextValues: Record<string, FormValue> = {};
     mapping.forEach(({ to, from }) => {
-      const target = fieldMap.get(to);
+      const target = inheritTargetMeta(subTableId, to);
       if (!target) return;
-      const v = pickDocValueOf(fields[from], target);
+      const v = pickDocValueOf(fields[from], target, ownerTableId);
       base[to] = v ?? '';
       nextValues[to] = v ?? '';
     });
+    const ref: PickRef = { tableId: rule.sourceTableId, recordId, inherit: mapping, base };
     setRows((prev) =>
-      prev.map((r) =>
-        r.key !== row.key
-          ? r
-          : {
-              ...r,
-              values: { ...r.values, ...nextValues },
-              pickRefs: {
-                ...(r.pickRefs ?? {}),
-                [field.id]: { tableId: rule.sourceTableId, recordId, inherit: mapping, base },
-              },
+      prev.map((r) => {
+        if (r.key !== row.key) return r;
+        if (isSub) {
+          const tid = subTableId as string;
+          return {
+            ...r,
+            subs: {
+              ...r.subs,
+              [tid]: (r.subs[tid] ?? []).map((s) =>
+                s.key === subKey
+                  ? {
+                      ...s,
+                      values: { ...s.values, ...nextValues },
+                      pickRefs: { ...(s.pickRefs ?? {}), [field.id]: ref },
+                    }
+                  : s,
+              ),
             },
-      ),
+          };
+        }
+        return {
+          ...r,
+          values: { ...r.values, ...nextValues },
+          pickRefs: { ...(r.pickRefs ?? {}), [field.id]: ref },
+        };
+      }),
     );
   };
 
-  /** 选中关联记录后：带出字段并记录回写引用（仅主表字段生效） */
+  /** 选中关联记录后：带出字段并记录回写引用（主表与子表行通用） */
   const handlePickSelect = (
     row: MainRowState,
     field: FieldMetaLite,
     rule: RelatedPickRule,
     recordId: string,
+    subTableId?: string,
+    subKey?: string,
   ) => {
     if (!recordId) {
-      setPickRef(row.key, field.id, undefined);
+      if (subTableId && subKey) setSubPickRef(row.key, subTableId, subKey, field.id, undefined);
+      else setPickRef(row.key, field.id, undefined);
       return;
     }
-    void applyInherit(row, field, rule, recordId);
+    void applyInherit(row, field, rule, recordId, subTableId, subKey);
   };
 
   /** 新建草稿落库前：把单据上已填的带出目标值写入新记录对应字段 */
@@ -1299,18 +1426,24 @@ export function DocForm({
     tempId: string,
   ): Promise<Record<string, unknown>> => {
     if (!owner) return {};
-    const ref = Object.values(owner.pickRefs ?? {}).find((r) => r.tempId === tempId);
-    if (!ref || !ref.inherit.length) return {};
-    const meta = await ensurePickTargetMeta(ref.tableId);
+    const entry = collectPickRefEntries(owner).find((e) => e.ref.tempId === tempId);
+    if (!entry || !entry.ref.inherit.length) return {};
+    const targetMeta = await ensurePickTargetMeta(entry.ref.tableId);
     const out: Record<string, unknown> = {};
-    ref.inherit.forEach(({ to, from }) => {
-      const target = fieldMap.get(to);
+    entry.ref.inherit.forEach(({ to, from }) => {
+      const target = entry.fieldOf(to);
       if (!target) return;
-      const cur = owner.values[to];
+      const cur = entry.valueOf(to);
       if (cur === undefined || isBlank(cur)) return;
-      const fromField = meta.fields.find((f) => f.id === from);
+      const fromField = targetMeta.fields.find((f) => f.id === from);
       if (!fromField) return;
-      const built = inheritedWriteValue(target, cur, fromField, meta.options[from] ?? []);
+      const built = inheritedWriteValue(
+        target,
+        cur,
+        fromField,
+        targetMeta.options[from] ?? [],
+        entry.ownerTableId,
+      );
       if (built !== undefined) out[from] = built;
     });
     return out;
@@ -1326,19 +1459,26 @@ export function DocForm({
       { tableId: string; recordId: string; fields: Record<string, unknown> }
     >();
     for (const row of rowsToSync) {
-      for (const ref of Object.values(row.pickRefs ?? {})) {
+      for (const entry of collectPickRefEntries(row)) {
+        const ref = entry.ref;
         // 表单内新建的记录在创建时已写入带出值，提交阶段跳过
         if (ref.tempId || !ref.recordId || !ref.inherit.length) continue;
         const recordId = ref.recordId;
-        const meta = await ensurePickTargetMeta(ref.tableId);
+        const targetMeta = await ensurePickTargetMeta(ref.tableId);
         ref.inherit.forEach(({ to, from }) => {
-          const target = fieldMap.get(to);
+          const target = entry.fieldOf(to);
           if (!target) return;
-          const cur = row.values[to];
+          const cur = entry.valueOf(to);
           if (sameFormValue(cur, ref.base[to])) return;
-          const fromField = meta.fields.find((f) => f.id === from);
+          const fromField = targetMeta.fields.find((f) => f.id === from);
           if (!fromField) return;
-          const built = inheritedWriteValue(target, cur, fromField, meta.options[from] ?? []);
+          const built = inheritedWriteValue(
+            target,
+            cur,
+            fromField,
+            targetMeta.options[from] ?? [],
+            entry.ownerTableId,
+          );
           if (built === undefined) return;
           const key = `${ref.tableId}:${recordId}`;
           const g = groups.get(key) ?? { tableId: ref.tableId, recordId, fields: {} };
@@ -1826,11 +1966,13 @@ export function DocForm({
       delete textDraftRefs.current[refKey];
       setMainOverride(rowKey, field.id, [tempId]);
     }
-    // 新建联系人：记录行内引用，单据上已填的带出目标值在落库时写入新记录
-    if (pick && !subTableId) {
+    // 新建联系人：记录行内引用（主表 / 子表行），单据上已填的带出目标值在落库时写入新记录
+    if (pick) {
       const mapping = (pick.rule.inheritFields ?? []).filter((m) => m.to && m.from);
       if (mapping.length) {
-        setPickRef(rowKey, field.id, { tableId: targetTableId, tempId, inherit: mapping, base: {} });
+        const ref: PickRef = { tableId: targetTableId, tempId, inherit: mapping, base: {} };
+        if (subTableId && subKey) setSubPickRef(rowKey, subTableId, subKey, field.id, ref);
+        else setPickRef(rowKey, field.id, ref);
       }
     }
     setDraftForm(null);
@@ -1900,11 +2042,13 @@ export function DocForm({
         if (r.key !== rowKey) return r;
         const overrides = { ...(r.overrides ?? {}) };
         const values = { ...r.values };
+        const pickRefs = { ...(r.pickRefs ?? {}) };
         allPickRules
           .filter((x) => x.tableId === config.tableId)
           .forEach((x) => {
             delete overrides[x.fieldId];
             delete values[x.fieldId];
+            delete pickRefs[x.fieldId];
           });
         // 组合推断字段的手动值随合同/客户切换一起清空，回到按新合同重新推断
         inferRules
@@ -1919,17 +2063,19 @@ export function DocForm({
             list.map((s) => {
               const subOverrides = { ...(s.overrides ?? {}) };
               const subValues = { ...s.values };
+              const subPickRefs = { ...(s.pickRefs ?? {}) };
               allPickRules
                 .filter((x) => x.tableId === tableId)
                 .forEach((x) => {
                   delete subOverrides[x.fieldId];
                   delete subValues[x.fieldId];
+                  delete subPickRefs[x.fieldId];
                 });
-              return { ...s, overrides: subOverrides, values: subValues };
+              return { ...s, overrides: subOverrides, values: subValues, pickRefs: subPickRefs };
             }),
           ]),
         );
-        return { ...r, overrides, values, subs };
+        return { ...r, overrides, values, pickRefs, subs };
       }),
     );
   };
@@ -2021,9 +2167,7 @@ export function DocForm({
       const tempMap = new Map<string, string>();
       for (const tempId of referencedDraftIds(rows, drafts, Object.values(textDraftRefs.current))) {
         const draft = drafts[tempId];
-        const owner = rows.find((r) =>
-          Object.values(r.pickRefs ?? {}).some((ref) => ref.tempId === tempId),
-        );
+        const owner = rows.find((r) => rowHasDraftRef(r, tempId));
         const realId = await createDraftRecord(draft, owner);
         tempMap.set(tempId, realId);
       }
@@ -2168,9 +2312,7 @@ export function DocForm({
       // 先建草稿关联记录：关系预置（所属客户）随创建一起写入
       for (const tempId of referencedDrafts) {
         const draft = drafts[tempId];
-        const owner = rows.find((r) =>
-          Object.values(r.pickRefs ?? {}).some((ref) => ref.tempId === tempId),
-        );
+        const owner = rows.find((r) => rowHasDraftRef(r, tempId));
         const realId = await createDraftRecord(draft, owner);
         tempMap.set(tempId, realId);
         createdDrafts.push({ tableId: draft.tableId, id: realId });
@@ -2351,10 +2493,8 @@ export function DocForm({
             }
             onChange={(ids) => {
               setValue(ids);
-              if (!subTableId) {
-                const id = Array.isArray(ids) ? String(ids[0] ?? '') : '';
-                handlePickSelect(row, field, rule, id);
-              }
+              const id = Array.isArray(ids) ? String(ids[0] ?? '') : '';
+              handlePickSelect(row, field, rule, id, subTableId, subKey);
             }}
             drafts={draftOptionsOf(field.linkTableId as string, customerId ? [customerId] : [])}
             onCreate={onCreate}
@@ -2375,17 +2515,17 @@ export function DocForm({
                 const next = typeof v === 'string' ? v : '';
                 if (!next) {
                   setValue(undefined);
-                  if (!subTableId) setPickRef(row.key, field.id, undefined);
+                  handlePickSelect(row, field, rule, '', subTableId, subKey);
                   return;
                 }
                 if (next.startsWith('__text__:')) {
                   setValue(next.slice('__text__:'.length));
-                  if (!subTableId) setPickRef(row.key, field.id, undefined);
+                  handlePickSelect(row, field, rule, '', subTableId, subKey);
                   return;
                 }
                 const hit = candidates.find((c) => c.id === next);
                 setValue(hit?.name ?? '');
-                if (!subTableId) handlePickSelect(row, field, rule, hit?.id ?? '');
+                handlePickSelect(row, field, rule, hit?.id ?? '', subTableId, subKey);
               }}
             />
             {onCreate ? (
@@ -2428,16 +2568,20 @@ export function DocForm({
         ) : !candidates.length ? (
           <span className="cfg-hint">该客户暂无可选{field.name}，可新建</span>
         ) : null}
-        {!subTableId && row.pickRefs?.[field.id]?.inherit.length ? (
-          <div className="sub-link-status">
-            <Tag size="small" color="cyan">
-              {`已从联系人带出：${(row.pickRefs?.[field.id]?.inherit ?? [])
-                .map((m) => fieldMap.get(m.to)?.name ?? '')
-                .filter(Boolean)
-                .join('、')}，可修改`}
-            </Tag>
-          </div>
-        ) : null}
+        {(() => {
+          const ref = pickRefOf(row, field.id, subTableId, subKey);
+          if (!ref?.inherit.length) return null;
+          return (
+            <div className="sub-link-status">
+              <Tag size="small" color="cyan">
+                {`已从联系人带出：${ref.inherit
+                  .map((m) => inheritTargetMeta(subTableId, m.to)?.name ?? '')
+                  .filter(Boolean)
+                  .join('、')}，可修改`}
+              </Tag>
+            </div>
+          );
+        })()}
       </div>
     );
   };
@@ -2607,6 +2751,13 @@ export function DocForm({
                               )}
                             />
                           )}
+                          {refsInheritTo(sub.pickRefs, field.id) ? (
+                            <div className="sub-link-status">
+                              <Tag size="small" color="cyan">
+                                已从联系人带出
+                              </Tag>
+                            </div>
+                          ) : null}
                         </td>
                       );
                     })}

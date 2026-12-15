@@ -1857,13 +1857,15 @@ export function DocSection({ config, fields, tables, onChange }: Props) {
                           ) : null}
                         </div>
                       ) : null}
-                      {isMain && rule.sourceFieldId
+                      {rule.sourceFieldId
                         ? (() => {
                             const inherit = rule.inheritFields ?? [];
+                            // 带出目标字段取规则所在表的字段：主表用主表字段，子表用该子表字段
+                            const ownerFields = isMain ? fields : subFieldMap[rule.tableId] ?? [];
                             const fromOptions = targetFields
                               .filter((f) => !f.unsupported && !f.isButton)
                               .map((f) => ({ label: f.name, value: f.id }));
-                            const toOptions = fields
+                            const toOptions = ownerFields
                               .filter(
                                 (f) =>
                                   !f.unsupported &&
@@ -1875,76 +1877,69 @@ export function DocSection({ config, fields, tables, onChange }: Props) {
                             const setInherit = (list: Array<{ to: string; from: string }>) =>
                               updatePickRule(idx, { inheritFields: list });
                             return (
-                              <div className="pick-rule-line pick-rule-create">
-                                <span className="cfg-hint">选中后带出</span>
-                                <Button
-                                  size="small"
-                                  theme="borderless"
-                                  onClick={() => setInherit([...inherit, { to: '', from: '' }])}
-                                >
-                                  + 添加带出字段
-                                </Button>
-                              </div>
+                              <>
+                                <div className="pick-rule-line pick-rule-create">
+                                  <span className="cfg-hint">选中后带出</span>
+                                  <Button
+                                    size="small"
+                                    theme="borderless"
+                                    onClick={() => setInherit([...inherit, { to: '', from: '' }])}
+                                  >
+                                    + 添加带出字段
+                                  </Button>
+                                </div>
+                                {inherit.map((item, i) => (
+                                  <div className="pick-rule-line" key={`inherit-${idx}-${i}`}>
+                                    <Select
+                                      size="small"
+                                      className="pick-rule-backlink"
+                                      value={item.from || undefined}
+                                      placeholder="联系人表字段"
+                                      optionList={fromOptions}
+                                      onChange={(v) =>
+                                        setInherit(
+                                          inherit.map((m, j) =>
+                                            j === i ? { ...m, from: String(v ?? '') } : m,
+                                          ),
+                                        )
+                                      }
+                                    />
+                                    <span className="cfg-hint">→</span>
+                                    <Select
+                                      size="small"
+                                      className="pick-rule-backlink"
+                                      value={item.to || undefined}
+                                      placeholder="单据字段"
+                                      optionList={toOptions}
+                                      onChange={(v) =>
+                                        setInherit(
+                                          inherit.map((m, j) =>
+                                            j === i ? { ...m, to: String(v ?? '') } : m,
+                                          ),
+                                        )
+                                      }
+                                    />
+                                    <Button
+                                      size="small"
+                                      theme="borderless"
+                                      type="danger"
+                                      onClick={() =>
+                                        setInherit(inherit.filter((_, j) => j !== i))
+                                      }
+                                    >
+                                      删除
+                                    </Button>
+                                  </div>
+                                ))}
+                                {inherit.length ? (
+                                  <div className="cfg-hint">
+                                    选中联系人后自动带出；带出后可在单据上修改，改动将覆盖写回联系人记录
+                                  </div>
+                                ) : null}
+                              </>
                             );
                           })()
                         : null}
-                      {isMain && rule.sourceFieldId
-                        ? (rule.inheritFields ?? []).map((item, i) => {
-                            const fromOptions = targetFields
-                              .filter((f) => !f.unsupported && !f.isButton)
-                              .map((f) => ({ label: f.name, value: f.id }));
-                            const toOptions = fields
-                              .filter(
-                                (f) =>
-                                  !f.unsupported &&
-                                  !f.isButton &&
-                                  isEditableType(f.type) &&
-                                  !isLinkType(f.type),
-                              )
-                              .map((f) => ({ label: f.name, value: f.id }));
-                            const list = rule.inheritFields ?? [];
-                            const patchRow = (patch: Partial<{ to: string; from: string }>) =>
-                              updatePickRule(idx, {
-                                inheritFields: list.map((m, j) => (j === i ? { ...m, ...patch } : m)),
-                              });
-                            return (
-                              <div className="pick-rule-line" key={`inherit-${idx}-${i}`}>
-                                <Select
-                                  size="small"
-                                  className="pick-rule-backlink"
-                                  value={item.from || undefined}
-                                  placeholder="联系人表字段"
-                                  optionList={fromOptions}
-                                  onChange={(v) => patchRow({ from: String(v ?? '') })}
-                                />
-                                <span className="cfg-hint">→</span>
-                                <Select
-                                  size="small"
-                                  className="pick-rule-backlink"
-                                  value={item.to || undefined}
-                                  placeholder="单据字段"
-                                  optionList={toOptions}
-                                  onChange={(v) => patchRow({ to: String(v ?? '') })}
-                                />
-                                <Button
-                                  size="small"
-                                  theme="borderless"
-                                  type="danger"
-                                  onClick={() =>
-                                    updatePickRule(idx, { inheritFields: list.filter((_, j) => j !== i) })
-                                  }
-                                >
-                                  删除
-                                </Button>
-                              </div>
-                            );
-                          })
-                        : null}
-                      {isMain && rule.sourceFieldId && (rule.inheritFields ?? []).length ? (
-                        <div className="cfg-hint">
-                          选中联系人后自动带出；带出后可在单据上修改，改动将覆盖写回联系人记录
-                        </div>
-                      ) : null}
                       {!targetId ? (
                         <div className="cfg-hint">请选择一个指向地址 / 联系人表的来源字段</div>
                       ) : null}
