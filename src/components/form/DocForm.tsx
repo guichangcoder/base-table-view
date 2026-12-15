@@ -24,6 +24,7 @@ import {
   type FormValue,
 } from '../../utils/valueConverter';
 import {
+  clearMetaCache,
   isEditableType,
   isLinkType,
   isReadonlyType,
@@ -636,7 +637,7 @@ export function DocForm({
     mainPairs.forEach((p) => add(config.tableId, p));
     subResolution.forEach((v, tableId) => v.pairMap.forEach((p) => add(tableId, p)));
 
-    // 子表上指向「客户档案子表」的双向关联字段：未配置映射时按客户档案唯一反向关联字段自动识别
+    // 子表上指向「客户档案子表」的关联字段：未配置映射时按客户档案的反向关联字段自动识别
     const customerReverseLinks = (meta?.customerFields ?? []).filter(
       (f) => isLinkType(f.type) && !!f.linkTableId,
     );
@@ -646,12 +647,13 @@ export function DocForm({
         // 已解析出映射的字段按映射处理，避免覆盖管理员意图
         if (subResolution.get(sm.tableId)?.pairMap.has(f.id)) return;
         const matched = customerReverseLinks.filter((c) => c.linkTableId === f.linkTableId);
-        // 反向关联字段不唯一时不猜，避免取错来源
-        if (matched.length !== 1) return;
+        if (!matched.length) return;
+        // 客户档案上有多个反向关联字段指向同一张表时不再跳过：优先取与子表字段同名的，其次取第一个
+        const source = matched.find((c) => c.name === f.name) ?? matched[0];
         out.push({
           tableId: sm.tableId,
           fieldId: f.id,
-          sourceFieldId: matched[0].id,
+          sourceFieldId: source.id,
           sourceTableId: f.linkTableId,
           allowCreate: true,
         });
@@ -2108,7 +2110,17 @@ export function DocForm({
       return;
     }
     try {
-      const data = await fetchDocFillData(meta, contractId);
+      let data = await fetchDocFillData(meta, contractId);
+      // 首次读取时客户关联可能因元信息/记录冷读而取空（并非真的未关联客户）：
+      // 强制刷新元信息缓存后重读一次，避免把「未就绪」误报成「合同未关联客户」。仅重试一次。
+      if (needCustomer && !data.hasHop2 && !data.hop2Error) {
+        clearMetaCache();
+        const fresh = await loadDocMeta(doc, fields);
+        if (fresh.customerTableId) {
+          setMeta(fresh);
+          data = await fetchDocFillData(fresh, contractId);
+        }
+      }
       const hints: string[] = [];
       if (needCustomer) {
         if (data.hop2Error) hints.push(`客户信息读取失败：${data.hop2Error}，请手动选择客户`);

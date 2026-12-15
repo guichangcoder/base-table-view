@@ -282,11 +282,32 @@ export async function fetchDocFillData(
   const hop1 = contract.fields;
   const hop1Display = contract.display;
 
+  // 配置了客户关联字段、却没能从合同表字段元信息里派生出客户表 id：这是元信息尚未就绪
+  // （合同表字段冷读），不能当成「合同未关联客户」，否则首次选择合同会误报。交由调用方刷新重试。
+  if (meta.customerFieldId && !meta.customerTableId) {
+    return {
+      hop1,
+      hop1Display,
+      hop2Count: 0,
+      hasHop2: false,
+      hop2Error: '客户关联字段尚未就绪',
+    };
+  }
+
   const customerIds =
     meta.customerFieldId && meta.customerTableId
       ? extractLinkIds(contract.fields[meta.customerFieldId])
       : [];
-  if (!customerIds.length) return { hop1, hop1Display, hop2Count: 0, hasHop2: false };
+  if (!customerIds.length) {
+    // 诊断：首次读到的客户关联单元格可能为空（冷读），据此区分「未就绪」与「确实无客户」
+    console.info('[docService] 合同客户关联为空', {
+      contractRecordId,
+      customerFieldId: meta.customerFieldId,
+      customerTableId: meta.customerTableId,
+      raw: contract.fields[meta.customerFieldId],
+    });
+    return { hop1, hop1Display, hop2Count: 0, hasHop2: false };
+  }
 
   try {
     const rows = await getRecordsByIds(meta.customerTableId, [customerIds[0]], userFieldIdsOf(meta.customerFields));
