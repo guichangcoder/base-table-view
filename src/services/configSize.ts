@@ -184,8 +184,17 @@ function compactHttp(h?: ButtonHttpConfig): ButtonHttpConfig | undefined {
   return out;
 }
 
-function compactField(f: FieldConfig): FieldConfig {
-  const out: FieldConfig = { fieldId: f.fieldId, visible: !!f.visible };
+/**
+ * 字段规则瘦身。
+ *
+ * `visible: true` 是缺省语义（读取侧按「不在 fields 里即可见」处理），因此：
+ * - 只有 `visible: false` 才落 `visible`；
+ * - 完全默认（可见且无其它规则）的字段整项不落盘，避免「每字段 40+ 字节」的白占。
+ * 返回 undefined 表示该项无需落盘。
+ */
+function compactField(f: FieldConfig): FieldConfig | undefined {
+  const out = { fieldId: f.fieldId } as FieldConfig;
+  if (f.visible === false) out.visible = false;
   if (f.required) out.required = true;
   if (f.readonly) out.readonly = true;
   if (f.label && f.label.trim()) out.label = f.label.trim();
@@ -200,41 +209,50 @@ function compactField(f: FieldConfig): FieldConfig {
     if (f.emphasis.highlight) e.highlight = f.emphasis.highlight;
     if (Object.keys(e).length) out.emphasis = e;
   }
-  return out;
+  return Object.keys(out).length > 1 ? out : undefined;
 }
 
+/** 分组瘦身：`columns: 2`、`collapsed: false` 是缺省值，不落盘 */
 function compactGroup(g: GroupConfig): GroupConfig {
-  const out: GroupConfig = {
+  const out = {
     id: g.id,
     name: g.name.trim() || '未命名分组',
     color: g.color,
-    columns: g.columns,
     fieldIds: g.fieldIds.filter(Boolean),
-  };
+  } as GroupConfig;
+  if (g.columns !== 2) out.columns = g.columns;
   if (g.collapsed) out.collapsed = true;
   return out;
 }
 
+/** 关联展示瘦身：空的目标字段列表与 `maxRows: 20` 是缺省值，不落盘 */
 function compactLink(l: LinkDisplayConfig): LinkDisplayConfig {
-  return {
-    fieldId: l.fieldId,
-    tableId: l.tableId,
-    displayFieldIds: l.displayFieldIds.filter(Boolean).slice(0, 8),
-    searchFieldIds: (l.searchFieldIds ?? []).filter(Boolean).slice(0, 2),
-    maxRows: Math.min(Math.max(l.maxRows || 20, 1), 100),
-  };
+  const out = { fieldId: l.fieldId, tableId: l.tableId } as LinkDisplayConfig;
+  const display = l.displayFieldIds.filter(Boolean).slice(0, 8);
+  const search = (l.searchFieldIds ?? []).filter(Boolean).slice(0, 2);
+  if (display.length) out.displayFieldIds = display;
+  if (search.length) out.searchFieldIds = search;
+  const maxRows = Math.min(Math.max(l.maxRows || 20, 1), 100);
+  if (maxRows !== 20) out.maxRows = maxRows;
+  return out;
 }
 
 function isSource(v: unknown): v is DocSource {
   return v === 'main' || v === 'hop1' || v === 'hop2';
 }
 
-function compactMapping(m?: DocMapping): DocMapping | undefined {
+/**
+ * 带出映射瘦身。
+ *
+ * defaultSrc 是该位置的缺省来源（子表 = main，主表带出 = hop1），与读取侧保持一致；
+ * 来源等于缺省值时不再落 `src`，读取侧会补回同一个值，语义不变。
+ */
+function compactMapping(m: DocMapping | undefined, defaultSrc: DocSource): DocMapping | undefined {
   if (!m) return undefined;
   const items: DocMapItem[] = [];
   (m.items ?? []).forEach((it) => {
     if (!it || !it.to) return;
-    const src: DocSource = isSource(it.src) ? it.src : 'hop1';
+    const src: DocSource = isSource(it.src) ? it.src : defaultSrc;
     // 选项值映射只保留双向都填了的项（按选项名称存储）
     const valueMap = (it.valueMap ?? [])
       .filter(
@@ -246,7 +264,11 @@ function compactMapping(m?: DocMapping): DocMapping | undefined {
           m.to.trim() !== '',
       )
       .map((m) => ({ from: m.from.trim(), to: m.to.trim() }));
-    const base = it.from ? { to: it.to, src, from: it.from } : { to: it.to, src };
+    const base = {
+      to: it.to,
+      ...(src === defaultSrc ? {} : { src }),
+      ...(it.from ? { from: it.from } : {}),
+    } as DocMapItem;
     items.push(valueMap.length ? { ...base, valueMap } : base);
   });
   return items.length ? { items } : undefined;
@@ -254,10 +276,12 @@ function compactMapping(m?: DocMapping): DocMapping | undefined {
 
 function compactSub(s: DocSubConfig): DocSubConfig | undefined {
   if (!s || !s.tableId) return undefined;
-  const out: DocSubConfig = { tableId: s.tableId, linkFieldId: s.linkFieldId || '' };
+  const out = { tableId: s.tableId } as DocSubConfig;
+  // 未选关联字段时留空是缺省语义，不落盘
+  if (s.linkFieldId) out.linkFieldId = s.linkFieldId;
   const required = Array.from(new Set((s.required ?? []).filter(Boolean)));
   if (required.length) out.required = required;
-  const mapping = compactMapping(s.mapping);
+  const mapping = compactMapping(s.mapping, 'main');
   if (mapping) out.mapping = mapping;
   const search = Object.entries(s.linkSearchFields ?? {})
     .filter(([fieldId, ids]) => !!fieldId && Array.isArray(ids) && ids.length > 0)
@@ -283,9 +307,12 @@ function compactLinkRule(r: LinkRule): LinkRule | undefined {
     const fieldIds = Array.from(new Set((r.create.fieldIds ?? []).filter(Boolean)));
     const requiredFieldIds = Array.from(new Set((r.create.requiredFieldIds ?? []).filter(Boolean)));
     const preset = (r.create.preset ?? []).filter((p) => !!p && !!p.to);
-    out.create = { enabled: true, fieldIds };
-    if (requiredFieldIds.length) out.create.requiredFieldIds = requiredFieldIds;
-    if (preset.length) out.create.preset = preset.map((p) => ({ to: p.to, fromDependency: true }));
+    // 新建可填字段为空是缺省语义，不落盘（读取侧补空数组）
+    const create = { enabled: true } as NonNullable<LinkRule['create']>;
+    if (fieldIds.length) create.fieldIds = fieldIds;
+    if (requiredFieldIds.length) create.requiredFieldIds = requiredFieldIds;
+    if (preset.length) create.preset = preset.map((p) => ({ to: p.to, fromDependency: true }));
+    out.create = create;
   }
   return out;
 }
@@ -293,12 +320,9 @@ function compactLinkRule(r: LinkRule): LinkRule | undefined {
 /** 人员字段来源规则瘦身：至少要有来源表，未选来源人员字段时也保留，便于下次继续配置 */
 function compactUserRule(r: UserFieldRule): UserFieldRule | undefined {
   if (!r || !r.tableId || !r.fieldId || !r.sourceTableId) return undefined;
-  const out: UserFieldRule = {
-    tableId: r.tableId,
-    fieldId: r.fieldId,
-    sourceTableId: r.sourceTableId,
-    sourceFieldId: r.sourceFieldId || '',
-  };
+  const out = { tableId: r.tableId, fieldId: r.fieldId, sourceTableId: r.sourceTableId } as UserFieldRule;
+  // 未选来源人员字段是缺省语义，不落盘
+  if (r.sourceFieldId) out.sourceFieldId = r.sourceFieldId;
   if (r.filterFieldId) out.filterFieldId = r.filterFieldId;
   if (r.filterFieldId && r.filterValueFieldId) {
     out.filterValueFieldId = r.filterValueFieldId;
@@ -376,11 +400,13 @@ function compactDoc(d?: DocConfig): DocConfig | undefined {
     (d.inferRules ?? []).length
   );
   if (!d.enabled && !hasBody) return undefined;
-  const out: DocConfig = { enabled: !!d.enabled, subs };
+  // enabled: false 是缺省语义（未启用单据），不落盘
+  const out = { subs } as DocConfig;
+  if (d.enabled) out.enabled = true;
   if (d.name && d.name.trim()) out.name = d.name.trim();
   if (d.contractFieldId) out.contractFieldId = d.contractFieldId;
   if (d.customerFieldId) out.customerFieldId = d.customerFieldId;
-  const main = compactMapping(d.main);
+  const main = compactMapping(d.main, 'hop1');
   if (main) out.main = main;
   const rules = (d.linkRules ?? [])
     .map(compactLinkRule)
@@ -725,13 +751,17 @@ export function serializeConfig(data: PluginData): PluginData {
   const out: PluginData = {
     version: CONFIG_VERSION,
     groups: data.groups.map(compactGroup).filter((g) => g.fieldIds.length > 0),
-    fields: data.fields.map(compactField),
+    // 完全默认（可见且无其它规则）的字段不落盘，读取侧按「缺省即可见」还原
+    fields: data.fields
+      .map(compactField)
+      .filter((f): f is FieldConfig => !!f),
     filterFieldIds: Array.from(new Set(data.filterFieldIds.filter(Boolean))),
     searchFieldIds: Array.from(new Set(data.searchFieldIds.filter(Boolean))),
     links: data.links.map(compactLink).filter((l) => l.fieldId && l.tableId),
   };
   if (data.baseToken) out.baseToken = data.baseToken;
-  if (data.baseId) out.baseId = data.baseId;
+  // baseId 与 baseToken 等价时不再重复落盘（归属校验用 token 即可）
+  if (data.baseId && data.baseId !== data.baseToken) out.baseId = data.baseId;
   if (data.tableId) out.tableId = data.tableId;
   const doc = compactDoc(data.doc);
   if (doc) out.doc = doc;
