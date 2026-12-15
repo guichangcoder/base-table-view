@@ -394,13 +394,17 @@ export function DocSection({ config, fields, tables, onChange }: Props) {
 
   /** 关联记录取值规则与目标表字段 */
   const pickRules = doc.relatedPickRules ?? [];
-  const pickSourceKey = useMemo(
-    () =>
-      Array.from(new Set(pickRules.map((r) => r.sourceTableId).filter(Boolean)))
-        .sort()
-        .join('|'),
-    [pickRules],
-  );
+  const pickSourceKey = useMemo(() => {
+    const ids = new Set<string>();
+    pickRules.forEach((r) => {
+      if (r.sourceTableId) ids.add(r.sourceTableId);
+      // 直连模式来源表 = 触发关联字段指向的表，一并加载其字段
+      const owner = r.tableId === config.tableId ? fields : subFieldMap[r.tableId] ?? [];
+      const t = owner.find((f) => f.id === r.fieldId);
+      if (t && isLinkType(t.type) && t.linkTableId) ids.add(t.linkTableId);
+    });
+    return Array.from(ids).sort().join('|');
+  }, [pickRules, fields, subFieldMap, config.tableId]);
 
   useEffect(() => {
     const ids = pickSourceKey.split('|').filter(Boolean);
@@ -582,8 +586,8 @@ export function DocSection({ config, fields, tables, onChange }: Props) {
       {
         tableId,
         fieldId: first.id,
-        sourceFieldId: '',
-        sourceTableId: '',
+        // 首个字段为关联字段时默认走直连模式，来源表即其指向的表
+        sourceTableId: isLinkType(first.type) && first.linkTableId ? first.linkTableId : '',
         createFieldIds: [],
       },
     ]);
@@ -1690,31 +1694,31 @@ export function DocSection({ config, fields, tables, onChange }: Props) {
 
           <div className="doc-map">
             <div className="doc-map-head">
-              <h3>关联记录取值（客户档案关联记录）</h3>
+              <h3>关联记录取值（关联记录带出）</h3>
               <span className="cfg-hint">
-                字段来源为客户档案关联字段时，系统会自动把多值转为单选选项，并支持无值时新建。
-                此处规则为可选覆盖：可指定来源、回写字段，或收窄新建弹窗可填字段；未配置时使用自动识别与自动回写。
+                触发字段为关联字段时（如子表「对接人」→ 客户联系人表）：选中记录即按「同名字段」自动带出到单据，可在此指定带出的来源字段。
+                触发字段为文本字段时：从客户档案的关联字段取候选，支持无值时新建。
               </span>
             </div>
-            {!customerTableId ? (
-              <div className="cfg-empty">请先配置合同表上的客户关联字段</div>
-            ) : !customerFields.some((f) => isLinkType(f.type)) ? (
-              <div className="cfg-empty">客户档案上暂无可用的关联字段（地址 / 联系人）</div>
-            ) : (
-              <>
+            <>
                 {pickRules.map((rule, idx) => {
                   const isMain = rule.tableId === config.tableId;
                   const subCfg = subs.find((s) => s.tableId === rule.tableId);
-                  const localFields = (
-                    isMain ? fields : subFieldMap[rule.tableId] ?? []
-                  ).filter(
+                  const ownerFields = isMain ? fields : subFieldMap[rule.tableId] ?? [];
+                  const localFields = ownerFields.filter(
                     (f) =>
                       !f.unsupported &&
                       !f.isButton &&
                       (isLinkType(f.type) || f.type === FT.Text) &&
                       (!subCfg || f.id !== subCfg.linkFieldId),
                   );
-                  const targetId = rule.sourceTableId;
+                  // 触发字段为关联字段时走直连模式：来源表 = 该关联字段指向的表
+                  const triggerMeta = localFields.find((f) => f.id === rule.fieldId);
+                  const directTrigger =
+                    !!triggerMeta && isLinkType(triggerMeta.type) && !!triggerMeta.linkTableId;
+                  const targetId = directTrigger
+                    ? (triggerMeta?.linkTableId ?? '')
+                    : rule.sourceTableId;
                   const targetFields = pickTableFields[targetId] ?? [];
                   const backLinkOptions = targetFields.filter(
                     (f) => isLinkType(f.type) && f.linkTableId === customerTableId,
@@ -1767,22 +1771,14 @@ export function DocSection({ config, fields, tables, onChange }: Props) {
                             label: `${f.name}${isLinkType(f.type) ? '（关联）' : ''}`,
                             value: f.id,
                           }))}
-                          onChange={(v) => updatePickRule(idx, { fieldId: String(v ?? '') })}
-                        />
-                        <Select
-                          size="small"
-                          className="pick-rule-source"
-                          value={rule.sourceFieldId}
-                          placeholder="客户档案关联字段"
-                          optionList={customerFields
-                            .filter((f) => isLinkType(f.type))
-                            .map((f) => ({ label: f.name, value: f.id }))}
                           onChange={(v) => {
-                            const sourceId = String(v ?? '');
-                            const sourceField = customerFields.find((f) => f.id === sourceId);
+                            const fid = String(v ?? '');
+                            const f = localFields.find((x) => x.id === fid);
+                            const direct = !!f && isLinkType(f.type) && !!f.linkTableId;
                             updatePickRule(idx, {
-                              sourceFieldId: sourceId,
-                              sourceTableId: sourceField?.linkTableId ?? '',
+                              fieldId: fid,
+                              sourceFieldId: '',
+                              sourceTableId: direct ? (f.linkTableId as string) : '',
                               backLinkFieldId: undefined,
                               createFieldIds: [],
                               requiredFieldIds: [],
@@ -1790,6 +1786,33 @@ export function DocSection({ config, fields, tables, onChange }: Props) {
                             });
                           }}
                         />
+                        {directTrigger ? (
+                          <span className="cfg-hint pick-rule-source">
+                            来源表：{tables.find((t) => t.id === targetId)?.name ?? '—'}
+                          </span>
+                        ) : (
+                          <Select
+                            size="small"
+                            className="pick-rule-source"
+                            value={rule.sourceFieldId}
+                            placeholder="客户档案关联字段"
+                            optionList={customerFields
+                              .filter((f) => isLinkType(f.type))
+                              .map((f) => ({ label: f.name, value: f.id }))}
+                            onChange={(v) => {
+                              const sourceId = String(v ?? '');
+                              const sourceField = customerFields.find((f) => f.id === sourceId);
+                              updatePickRule(idx, {
+                                sourceFieldId: sourceId,
+                                sourceTableId: sourceField?.linkTableId ?? '',
+                                backLinkFieldId: undefined,
+                                createFieldIds: [],
+                                requiredFieldIds: [],
+                                inheritFields: [],
+                              });
+                            }}
+                          />
+                        )}
                         <Button
                           size="small"
                           theme="borderless"
@@ -1857,15 +1880,15 @@ export function DocSection({ config, fields, tables, onChange }: Props) {
                           ) : null}
                         </div>
                       ) : null}
-                      {rule.sourceFieldId
+                      {directTrigger || rule.sourceFieldId
                         ? (() => {
                             const inherit = rule.inheritFields ?? [];
                             // 带出目标字段取规则所在表的字段：主表用主表字段，子表用该子表字段
-                            const ownerFields = isMain ? fields : subFieldMap[rule.tableId] ?? [];
+                            const inheritTargets = ownerFields;
                             const fromOptions = targetFields
                               .filter((f) => !f.unsupported && !f.isButton)
                               .map((f) => ({ label: f.name, value: f.id }));
-                            const toOptions = ownerFields
+                            const toOptions = inheritTargets
                               .filter(
                                 (f) =>
                                   !f.unsupported &&
@@ -1935,6 +1958,10 @@ export function DocSection({ config, fields, tables, onChange }: Props) {
                                   <div className="cfg-hint">
                                     选中联系人后自动带出；带出后可在单据上修改，改动将覆盖写回联系人记录
                                   </div>
+                                ) : directTrigger ? (
+                                  <div className="cfg-hint">
+                                    未配置时按「同名字段」自动带出；如需指定，请添加带出字段
+                                  </div>
                                 ) : null}
                               </>
                             );
@@ -1949,7 +1976,7 @@ export function DocSection({ config, fields, tables, onChange }: Props) {
                           fieldMeta &&
                           isLinkType(fieldMeta.type) &&
                           fieldMeta.linkTableId &&
-                          fieldMeta.linkTableId !== rule.sourceTableId
+                          fieldMeta.linkTableId !== targetId
                         ) {
                           return (
                             <div className="cfg-hint">
@@ -1966,7 +1993,6 @@ export function DocSection({ config, fields, tables, onChange }: Props) {
                   + 添加关联记录取值规则
                 </Button>
               </>
-            )}
           </div>
         </>
       )}

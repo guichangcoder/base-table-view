@@ -210,11 +210,14 @@ export interface LinkRule {
 export interface RelatedPickRule {
   /** 规则所在表：主表为 config.tableId，子表为子表 id */
   tableId: string;
-  /** 本表字段 id（文本或关联字段） */
+  /** 本表字段 id（文本或关联字段）；字段为关联字段时走「直连模式」 */
   fieldId: string;
-  /** 客户档案上指向候选记录表的反向关联字段 id */
-  sourceFieldId: string;
-  /** 候选记录所在数据表 id（= 来源字段的 linkTableId） */
+  /**
+   * 旧链路：客户档案上指向候选记录表的反向关联字段 id。
+   * 留空表示直连模式——本表触发字段本身是关联字段，选中记录即从该记录带出字段。
+   */
+  sourceFieldId?: string;
+  /** 来源记录所在数据表 id：直连模式 = 触发字段的 linkTableId；旧链路 = sourceFieldId 的 linkTableId */
   sourceTableId: string;
   /** 新建记录时写入的「目标表指向客户档案」的关联字段 id */
   backLinkFieldId?: string;

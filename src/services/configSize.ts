@@ -223,15 +223,15 @@ function compactUserRule(r: UserFieldRule): UserFieldRule | undefined {
   return out;
 }
 
-/** 关联记录取值规则瘦身：缺少表/字段/来源时整条丢弃 */
+/** 关联记录取值规则瘦身：缺少表/字段/来源表时整条丢弃（sourceFieldId 可空 = 直连模式） */
 function compactRelatedPickRule(r: RelatedPickRule): RelatedPickRule | undefined {
-  if (!r || !r.tableId || !r.fieldId || !r.sourceFieldId || !r.sourceTableId) return undefined;
+  if (!r || !r.tableId || !r.fieldId || !r.sourceTableId) return undefined;
   const out: RelatedPickRule = {
     tableId: r.tableId,
     fieldId: r.fieldId,
-    sourceFieldId: r.sourceFieldId,
     sourceTableId: r.sourceTableId,
   };
+  if (r.sourceFieldId) out.sourceFieldId = r.sourceFieldId;
   if (r.backLinkFieldId) out.backLinkFieldId = r.backLinkFieldId;
   const fields = Array.from(new Set((r.createFieldIds ?? []).filter(Boolean)));
   if (fields.length) out.createFieldIds = fields;
@@ -510,8 +510,10 @@ function hydrateRelatedPickRule(raw: unknown): RelatedPickRule | undefined {
   const fieldId = typeof r.fieldId === 'string' ? r.fieldId : '';
   const sourceFieldId = typeof r.sourceFieldId === 'string' ? r.sourceFieldId : '';
   const sourceTableId = typeof r.sourceTableId === 'string' ? r.sourceTableId : '';
-  if (!tableId || !fieldId || !sourceFieldId || !sourceTableId) return undefined;
-  const out: RelatedPickRule = { tableId, fieldId, sourceFieldId, sourceTableId };
+  // 直连模式下 sourceFieldId 为空，只要求来源表存在
+  if (!tableId || !fieldId || !sourceTableId) return undefined;
+  const out: RelatedPickRule = { tableId, fieldId, sourceTableId };
+  if (sourceFieldId) out.sourceFieldId = sourceFieldId;
   if (typeof r.backLinkFieldId === 'string' && r.backLinkFieldId) {
     out.backLinkFieldId = r.backLinkFieldId;
   }

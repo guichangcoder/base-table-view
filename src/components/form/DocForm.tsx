@@ -624,8 +624,19 @@ export function DocForm({
       const isText = to.type === FT.Text;
       const isLink = isLinkType(to.type);
       if (!isText && !isLink) return;
-      // 目标关联字段必须和客户档案上的来源字段指向同一张表
-      if (isLink && to.linkTableId !== p.from.linkTableId) return;
+      if (isLink) {
+        // 目标关联字段：直连模式 —— 选中该关联记录即从记录本身带出字段，
+        // 来源表取触发字段指向的数据表，不再绕经客户档案的反向关联字段。
+        if (!to.linkTableId) return;
+        out.push({
+          tableId,
+          fieldId: to.id,
+          sourceTableId: to.linkTableId,
+          allowCreate: true,
+        });
+        return;
+      }
+      // 目标文本字段：沿用旧链路，候选取自客户档案上的反向关联字段
       out.push({
         tableId,
         fieldId: to.id,
@@ -637,7 +648,8 @@ export function DocForm({
     mainPairs.forEach((p) => add(config.tableId, p));
     subResolution.forEach((v, tableId) => v.pairMap.forEach((p) => add(tableId, p)));
 
-    // 子表上指向「客户档案子表」的关联字段：未配置映射时按客户档案的反向关联字段自动识别
+    // 子表上直接指向「客户档案子表」的关联字段（如对接人 → 客户联系人表）：
+    // 直连模式，选中记录即按同名字段带出，来源表即该关联字段指向的表。
     const customerReverseLinks = (meta?.customerFields ?? []).filter(
       (f) => isLinkType(f.type) && !!f.linkTableId,
     );
@@ -648,12 +660,9 @@ export function DocForm({
         if (subResolution.get(sm.tableId)?.pairMap.has(f.id)) return;
         const matched = customerReverseLinks.filter((c) => c.linkTableId === f.linkTableId);
         if (!matched.length) return;
-        // 客户档案上有多个反向关联字段指向同一张表时不再跳过：优先取与子表字段同名的，其次取第一个
-        const source = matched.find((c) => c.name === f.name) ?? matched[0];
         out.push({
           tableId: sm.tableId,
           fieldId: f.id,
-          sourceFieldId: source.id,
           sourceTableId: f.linkTableId,
           allowCreate: true,
         });
@@ -662,13 +671,24 @@ export function DocForm({
     return out;
   }, [mainPairs, subResolution, config.tableId, meta]);
 
-  /** 显式规则覆盖自动识别结果 */
+  /** 显式规则覆盖自动识别结果；触发字段为关联字段时强制走直连模式 */
   const allPickRules = useMemo<RelatedPickRule[]>(() => {
+    const lookup = (tableId: string, fieldId: string): FieldMetaLite | undefined =>
+      tableId === config.tableId
+        ? fieldMap.get(fieldId)
+        : meta?.subMetas.find((m) => m.tableId === tableId)?.fields.find((f) => f.id === fieldId);
     const m = new Map<string, RelatedPickRule>();
     autoPickRules.forEach((r) => m.set(`${r.tableId}:${r.fieldId}`, r));
-    explicitPickRules.forEach((r) => m.set(`${r.tableId}:${r.fieldId}`, r));
+    explicitPickRules.forEach((r) => {
+      const t = r.tableId ? lookup(r.tableId, r.fieldId) : undefined;
+      const direct = !!t && isLinkType(t.type) && !!t.linkTableId;
+      m.set(
+        `${r.tableId}:${r.fieldId}`,
+        direct ? { ...r, sourceFieldId: '', sourceTableId: t.linkTableId as string } : r,
+      );
+    });
     return Array.from(m.values());
-  }, [autoPickRules, explicitPickRules]);
+  }, [autoPickRules, explicitPickRules, fieldMap, meta, config.tableId]);
 
   const pickRuleOf = (tableId: string | undefined, fieldId: string): RelatedPickRule | undefined =>
     tableId ? allPickRules.find((r) => r.tableId === tableId && r.fieldId === fieldId) : undefined;
@@ -874,6 +894,8 @@ export function DocForm({
     const pending: Array<{ key: string; tableId: string; ids: string[] }> = [];
     rows.forEach((row) => {
       allPickRules.forEach((rule) => {
+        // 直连模式：候选即目标表整表记录，无需按客户档案预取
+        if (!rule.sourceFieldId) return;
         const ids = extractLinkIds(row.sourceData?.hop2?.[rule.sourceFieldId]).filter(
           (id) => !!id && !id.startsWith(TEMP_PREFIX),
         );
@@ -1098,11 +1120,13 @@ export function DocForm({
     );
   };
 
-  /** 客户档案反向关联字段里保存的候选记录 id（地址 / 联系人） */
-  const pickIdsOf = (row: MainRowState, rule: RelatedPickRule): string[] =>
-    extractLinkIds(row.sourceData?.hop2?.[rule.sourceFieldId]).filter(
+  /** 客户档案反向关联字段里保存的候选记录 id（地址 / 联系人）；直连模式无预取候选 */
+  const pickIdsOf = (row: MainRowState, rule: RelatedPickRule): string[] => {
+    if (!rule.sourceFieldId) return [];
+    return extractLinkIds(row.sourceData?.hop2?.[rule.sourceFieldId]).filter(
       (id) => !!id && !id.startsWith(TEMP_PREFIX),
     );
+  };
 
   const pickKeyOf = (tableId: string, ids: string[]): string =>
     `${tableId}:${Array.from(new Set(ids)).sort().join(',')}`;
@@ -1363,26 +1387,49 @@ export function DocForm({
     subKey?: string,
   ) => {
     const isSub = !!(subTableId && subKey);
-    const mapping = (rule.inheritFields ?? []).filter((m) => m.to && m.from);
+    let mapping = (rule.inheritFields ?? []).filter((m) => m.to && m.from);
+    // 直连模式且未显式配置带出字段：默认按「同名字段」自动带出（可被显式配置覆盖）
+    if (!mapping.length && !rule.sourceFieldId) {
+      const ownerFields = isSub
+        ? meta?.subMetas.find((m) => m.tableId === subTableId)?.fields ?? []
+        : fields;
+      const srcMeta = await ensurePickTargetMeta(rule.sourceTableId);
+      mapping = ownerFields
+        .filter(
+          (f) =>
+            f.id !== field.id &&
+            !f.unsupported &&
+            !f.isButton &&
+            isEditableType(f.type) &&
+            !isLinkType(f.type),
+        )
+        .map((f) => {
+          const src = srcMeta.fields.find(
+            (x) => !x.unsupported && !x.isButton && x.name.trim() === f.name.trim(),
+          );
+          return src ? { to: f.id, from: src.id } : null;
+        })
+        .filter((m): m is { to: string; from: string } => !!m);
+    }
     if (!mapping.length) {
       if (isSub) setSubPickRef(row.key, subTableId as string, subKey as string, field.id, undefined);
       else setPickRef(row.key, field.id, undefined);
       return;
     }
     const ownerTableId = subTableId ?? (config.tableId as string);
-    let fields: Record<string, unknown> = {};
+    let recFields: Record<string, unknown> = {};
     try {
       const [rec] = await getRecordsByIds(rule.sourceTableId, [recordId]);
-      fields = rec?.fields ?? {};
+      recFields = rec?.fields ?? {};
     } catch {
-      fields = {};
+      recFields = {};
     }
     const base: Record<string, FormValue> = {};
     const nextValues: Record<string, FormValue> = {};
     mapping.forEach(({ to, from }) => {
       const target = inheritTargetMeta(subTableId, to);
       if (!target) return;
-      const v = pickDocValueOf(fields[from], target, ownerTableId);
+      const v = pickDocValueOf(recFields[from], target, ownerTableId);
       base[to] = v ?? '';
       nextValues[to] = v ?? '';
     });
@@ -1827,7 +1874,7 @@ export function DocForm({
       // 同名字段自动带出：当前行已有的职务 / 联系电话 / 邮箱等直接预填
       const inherited = inheritedPrefill(row, subTableId, subKey, fields);
       // 目标表没有回写字段时，改为新建后更新客户档案的反向关联字段
-      const existing = extractLinkIds(row.sourceData?.hop2?.[rule.sourceFieldId]).filter(
+      const existing = extractLinkIds(row.sourceData?.hop2?.[rule.sourceFieldId ?? '']).filter(
         (id) => !!id && !id.startsWith(TEMP_PREFIX),
       );
       setDraftForm((prev) =>
@@ -1840,7 +1887,7 @@ export function DocForm({
                 : {
                     tableId: customerTableId,
                     recordId: customerRecordId,
-                    fieldId: rule.sourceFieldId,
+                    fieldId: rule.sourceFieldId ?? '',
                     targetTableId: rule.sourceTableId,
                     appendRecordIds: existing,
                   },
@@ -2476,10 +2523,12 @@ export function DocForm({
     const tableId = subTableId ?? (config.tableId as string);
     const rule = pickRuleOf(tableId, field.id);
     if (!rule) return null;
-    const candidates = pickCandidatesOf(row, rule);
+    // 直连模式：触发字段本身是关联字段，候选即目标表整表记录，不再依赖客户档案
+    const direct = !rule.sourceFieldId;
+    const candidates = direct ? [] : pickCandidatesOf(row, rule);
     const customerId = row.sourceData?.hop2RecordId ?? '';
     const isLinkField = isLinkType(field.type) && !!field.linkTableId;
-    const canCreate = !!rule.allowCreate;
+    const canCreate = !direct && !!rule.allowCreate;
     const onCreate = canCreate
       ? () => void openPickDraftForm(row, subTableId, subKey, field, rule, isLinkField ? 'link' : 'text')
       : undefined;
@@ -2507,21 +2556,27 @@ export function DocForm({
           <LinkFieldSelect
             single
             tableId={field.linkTableId as string}
-            recordIds={candidates.map((c) => c.id)}
+            recordIds={direct ? undefined : candidates.map((c) => c.id)}
             value={Array.isArray(value) ? value.map(String) : []}
-            disabled={!customerId}
+            disabled={direct ? saving : !customerId}
             placeholder={
-              customerId && !candidates.length
-                ? `该客户暂无可选${field.name}，可新建`
-                : undefined
+              direct
+                ? `搜索并选择${field.name}`
+                : customerId && !candidates.length
+                  ? `该客户暂无可选${field.name}，可新建`
+                  : undefined
             }
             onChange={(ids) => {
               setValue(ids);
               const id = Array.isArray(ids) ? String(ids[0] ?? '') : '';
               handlePickSelect(row, field, rule, id, subTableId, subKey);
             }}
-            drafts={draftOptionsOf(field.linkTableId as string, customerId ? [customerId] : [])}
-            onCreate={onCreate}
+            drafts={
+              direct
+                ? undefined
+                : draftOptionsOf(field.linkTableId as string, customerId ? [customerId] : [])
+            }
+            onCreate={direct ? undefined : onCreate}
             createText={`新建${field.name}`}
             createDisabled={!customerId || saving}
           />
@@ -2587,7 +2642,7 @@ export function DocForm({
               {sourceTag(src ?? 'main')}
             </Tag>
           </div>
-        ) : !customerId ? (
+        ) : direct ? null : !customerId ? (
           <span className="cfg-hint">请先选择合同并带出客户</span>
         ) : !candidates.length ? (
           <span className="cfg-hint">该客户暂无可选{field.name}，可新建</span>
