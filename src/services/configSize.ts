@@ -232,6 +232,7 @@ function compactRelatedPickRule(r: RelatedPickRule): RelatedPickRule | undefined
     sourceTableId: r.sourceTableId,
   };
   if (r.sourceFieldId) out.sourceFieldId = r.sourceFieldId;
+  if (r.matchFieldId) out.matchFieldId = r.matchFieldId;
   if (r.backLinkFieldId) out.backLinkFieldId = r.backLinkFieldId;
   const fields = Array.from(new Set((r.createFieldIds ?? []).filter(Boolean)));
   if (fields.length) out.createFieldIds = fields;
@@ -514,6 +515,7 @@ function hydrateRelatedPickRule(raw: unknown): RelatedPickRule | undefined {
   if (!tableId || !fieldId || !sourceTableId) return undefined;
   const out: RelatedPickRule = { tableId, fieldId, sourceTableId };
   if (sourceFieldId) out.sourceFieldId = sourceFieldId;
+  if (typeof r.matchFieldId === 'string' && r.matchFieldId) out.matchFieldId = r.matchFieldId;
   if (typeof r.backLinkFieldId === 'string' && r.backLinkFieldId) {
     out.backLinkFieldId = r.backLinkFieldId;
   }

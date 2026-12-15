@@ -1787,9 +1787,25 @@ export function DocSection({ config, fields, tables, onChange }: Props) {
                           }}
                         />
                         {directTrigger ? (
-                          <span className="cfg-hint pick-rule-source">
-                            来源表：{tables.find((t) => t.id === targetId)?.name ?? '—'}
-                          </span>
+                          <>
+                            <span className="cfg-hint pick-rule-source">
+                              来源表：{tables.find((t) => t.id === targetId)?.name ?? '—'}
+                            </span>
+                            {/* 归属客户字段：候选表上指向「客户档案」的关联字段，运行时据此按当前客户收窄候选 */}
+                            <Select
+                              size="small"
+                              className="pick-rule-backlink"
+                              value={rule.matchFieldId ?? ''}
+                              placeholder="归属客户字段（默认自动识别）"
+                              optionList={backLinkOptions.map((f) => ({
+                                label: f.name,
+                                value: f.id,
+                              }))}
+                              onChange={(v) =>
+                                updatePickRule(idx, { matchFieldId: String(v ?? '') })
+                              }
+                            />
+                          </>
                         ) : (
                           <Select
                             size="small"

@@ -40,6 +40,7 @@ import {
   extractLinkIds,
   getRecordsByIds,
   listLinkCandidates,
+  listRecordIdsByLink,
   listRecords,
   listUserCandidates,
   updateRecord,
@@ -48,6 +49,7 @@ import {
   type UserCandidate,
 } from '../../services/recordService';
 import {
+  CUSTOMER_NOT_READY,
   collectAuto,
   docReady,
   fetchDocFillData,
@@ -477,6 +479,10 @@ export function DocForm({
   /** 客户档案反向关联字段中的候选记录（按 表 + 记录 id 集合 缓存） */
   const [pickCandidates, setPickCandidates] = useState<Record<string, LinkCandidate[]>>({});
   const pickRequested = useRef<Set<string>>(new Set());
+  /** 直连模式：候选表上「指向客户档案」的归属关联字段缓存（tableId → 字段 id，'' 表示未找到） */
+  const matchFieldCache = useRef<Map<string, string>>(new Map());
+  /** 已初始化的表单签名（mode:recordId）：元信息变化时据此跳过重置，避免把用户已选合同重置成空行 */
+  const initedRef = useRef<string>('');
   /** 文本字段选择「新建联系人」后引用的草稿：提交时确保落库 */
   const textDraftRefs = useRef<Record<string, string>>({});
   /** 带出 / 回写涉及的来源记录表字段与选项缓存：tableId → { fields, options } */
@@ -648,18 +654,14 @@ export function DocForm({
     mainPairs.forEach((p) => add(config.tableId, p));
     subResolution.forEach((v, tableId) => v.pairMap.forEach((p) => add(tableId, p)));
 
-    // 子表上直接指向「客户档案子表」的关联字段（如对接人 → 客户联系人表）：
-    // 直连模式，选中记录即按同名字段带出，来源表即该关联字段指向的表。
-    const customerReverseLinks = (meta?.customerFields ?? []).filter(
-      (f) => isLinkType(f.type) && !!f.linkTableId,
-    );
+    // 子表上直接指向外部表的关联字段（如对接人 → 客户联系人表 / 客户地址表）：
+    // 直连模式，选中记录即按同名字段带出；候选运行时会按「候选表指向客户档案的归属字段」收窄到当前客户。
+    // 不再要求客户档案上有反向关联字段（联系人表/地址表本身已带指向客户档案的关联字段即可）。
     meta?.subMetas.forEach((sm) => {
       sm.fields.forEach((f) => {
         if (!isLinkType(f.type) || !f.linkTableId || f.id === sm.linkFieldId) return;
         // 已解析出映射的字段按映射处理，避免覆盖管理员意图
         if (subResolution.get(sm.tableId)?.pairMap.has(f.id)) return;
-        const matched = customerReverseLinks.filter((c) => c.linkTableId === f.linkTableId);
-        if (!matched.length) return;
         out.push({
           tableId: sm.tableId,
           fieldId: f.id,
@@ -826,9 +828,14 @@ export function DocForm({
     };
   };
 
-  // 打开时初始化：新增态给一行空白主表记录；编辑态载入已有记录与子表记录
+  // 打开时初始化：新增态给一行空白主表记录；编辑态载入已有记录与子表记录。
+  // 用 initedRef 记录已初始化的签名：meta/字段等后续变化不重置 rows，
+  // 避免「选了合同后因元信息刷新被重置成空行 → patchRow 失配」的首次空白问题。
   useEffect(() => {
     if (!open || !meta) return;
+    const sig = `${mode}:${record?.recordId ?? ''}`;
+    if (initedRef.current === sig) return;
+    initedRef.current = sig;
     setMissing({});
     setDrafts({});
     textDraftRefs.current = {};
@@ -888,32 +895,111 @@ export function DocForm({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, meta, mode, record?.recordId]);
 
-  // 读取客户档案反向关联的候选记录：同一候选集合只请求一次
+  // 关闭时清空初始化标记，保证下次打开同一表单能重新初始化
+  useEffect(() => {
+    if (!open) initedRef.current = '';
+  }, [open]);
+
+  /** 旧链路候选缓存键：按「候选表 + 候选记录 id 集合」 */
+  const pickKeyOf = (tableId: string, ids: string[]): string =>
+    `${tableId}:${Array.from(new Set(ids)).sort().join(',')}`;
+  /** 直连模式候选缓存键：按「候选表 + 归属字段 + 当前客户」 */
+  const pickDirectKey = (tableId: string, matchFieldId: string, customerId: string): string =>
+    `cust|${tableId}|${matchFieldId}|${customerId}`;
+
+  /** 旧链路：客户档案反向关联字段里保存的候选记录 id；直连模式走正向反查，这里返回 [] */
+  const pickIdsOf = (row: MainRowState, rule: RelatedPickRule): string[] => {
+    if (!rule.sourceFieldId) return [];
+    return extractLinkIds(row.sourceData?.hop2?.[rule.sourceFieldId]).filter(
+      (id) => !!id && !id.startsWith(TEMP_PREFIX),
+    );
+  };
+
+  const pickCandidatesOf = (row: MainRowState, rule: RelatedPickRule): LinkCandidate[] => {
+    if (!rule.sourceFieldId) {
+      // 直连模式：候选 = 候选表上「归属字段 contains 当前客户」正向反查出的记录
+      const customerId = row.sourceData?.hop2RecordId ?? '';
+      const matchFieldId =
+        rule.matchFieldId || matchFieldCache.current.get(rule.sourceTableId) || '';
+      if (!customerId || !matchFieldId) return [];
+      return pickCandidates[pickDirectKey(rule.sourceTableId, matchFieldId, customerId)] ?? [];
+    }
+    const ids = pickIdsOf(row, rule);
+    if (!ids.length) return [];
+    return pickCandidates[pickKeyOf(rule.sourceTableId, ids)] ?? [];
+  };
+
+  /**
+   * 预取「关联记录取值」候选（同一候选集合只请求一次）：
+   * - 旧链路：客户档案反向关联字段里保存的记录 id → 回读候选；
+   * - 直连模式：候选表上「归属字段 contains 当前客户 id」正向反查 → 回读候选，
+   *   把可选范围收窄到当前客户关联的记录（不再整表可搜）。
+   */
   useEffect(() => {
     if (!open) return;
-    const pending: Array<{ key: string; tableId: string; ids: string[] }> = [];
-    rows.forEach((row) => {
-      allPickRules.forEach((rule) => {
-        // 直连模式：候选即目标表整表记录，无需按客户档案预取
-        if (!rule.sourceFieldId) return;
-        const ids = extractLinkIds(row.sourceData?.hop2?.[rule.sourceFieldId]).filter(
-          (id) => !!id && !id.startsWith(TEMP_PREFIX),
-        );
-        if (!ids.length) return;
-        const key = `${rule.sourceTableId}:${Array.from(new Set(ids)).sort().join(',')}`;
-        if (pickCandidates[key] || pickRequested.current.has(key)) return;
-        pickRequested.current.add(key);
-        pending.push({ key, tableId: rule.sourceTableId, ids });
-      });
-    });
-    pending.forEach(({ key, tableId, ids }) => {
-      listLinkCandidates(tableId, { recordIds: ids })
-        .then((list) => setPickCandidates((prev) => ({ ...prev, [key]: list })))
-        .catch(() => {
-          pickRequested.current.delete(key);
-        });
-    });
-  }, [open, rows, allPickRules, pickCandidates]);
+    let alive = true;
+    const customerTableId = meta?.customerTableId ?? '';
+
+    const resolveMatchField = async (tableId: string): Promise<string> => {
+      const cached = matchFieldCache.current.get(tableId);
+      if (cached !== undefined) return cached;
+      let fieldId = '';
+      try {
+        const list = await listFieldsCached(tableId);
+        const hit = list.find((f) => isLinkType(f.type) && f.linkTableId === customerTableId);
+        fieldId = hit?.id ?? '';
+      } catch {
+        fieldId = '';
+      }
+      matchFieldCache.current.set(tableId, fieldId);
+      return fieldId;
+    };
+
+    const run = async () => {
+      for (const row of rows) {
+        const customerId = row.sourceData?.hop2RecordId ?? '';
+        for (const rule of allPickRules) {
+          if (rule.sourceFieldId) {
+            const ids = extractLinkIds(row.sourceData?.hop2?.[rule.sourceFieldId]).filter(
+              (id) => !!id && !id.startsWith(TEMP_PREFIX),
+            );
+            if (!ids.length) continue;
+            const key = pickKeyOf(rule.sourceTableId, ids);
+            if (pickCandidates[key] || pickRequested.current.has(key)) continue;
+            pickRequested.current.add(key);
+            try {
+              const list = await listLinkCandidates(rule.sourceTableId, { recordIds: ids });
+              if (!alive) return;
+              setPickCandidates((prev) => ({ ...prev, [key]: list }));
+            } catch {
+              pickRequested.current.delete(key);
+            }
+            continue;
+          }
+          // 直连模式：需当前客户 + 可推导的归属字段才能收窄
+          if (!customerId) continue;
+          const matchFieldId = rule.matchFieldId || (await resolveMatchField(rule.sourceTableId));
+          if (!alive) return;
+          if (!matchFieldId) continue;
+          const key = pickDirectKey(rule.sourceTableId, matchFieldId, customerId);
+          if (pickCandidates[key] || pickRequested.current.has(key)) continue;
+          pickRequested.current.add(key);
+          try {
+            const ids = await listRecordIdsByLink(rule.sourceTableId, matchFieldId, customerId);
+            const list = await listLinkCandidates(rule.sourceTableId, { recordIds: ids });
+            if (!alive) return;
+            setPickCandidates((prev) => ({ ...prev, [key]: list }));
+          } catch {
+            pickRequested.current.delete(key);
+          }
+        }
+      }
+    };
+    void run();
+    return () => {
+      alive = false;
+    };
+  }, [open, rows, allPickRules, pickCandidates, meta?.customerTableId]);
 
   /** 组合推断：目标字段 id → 由内置规则行直接构建的查找表（无需读取数据表） */
   const inferRules: DocInferRule[] = config.doc?.inferRules ?? [];
@@ -1118,23 +1204,6 @@ export function DocForm({
         return { ...r, overrides };
       }),
     );
-  };
-
-  /** 客户档案反向关联字段里保存的候选记录 id（地址 / 联系人）；直连模式无预取候选 */
-  const pickIdsOf = (row: MainRowState, rule: RelatedPickRule): string[] => {
-    if (!rule.sourceFieldId) return [];
-    return extractLinkIds(row.sourceData?.hop2?.[rule.sourceFieldId]).filter(
-      (id) => !!id && !id.startsWith(TEMP_PREFIX),
-    );
-  };
-
-  const pickKeyOf = (tableId: string, ids: string[]): string =>
-    `${tableId}:${Array.from(new Set(ids)).sort().join(',')}`;
-
-  const pickCandidatesOf = (row: MainRowState, rule: RelatedPickRule): LinkCandidate[] => {
-    const ids = pickIdsOf(row, rule);
-    if (!ids.length) return [];
-    return pickCandidates[pickKeyOf(rule.sourceTableId, ids)] ?? [];
   };
 
   /** 引用类来源（关联、人员）、目标非引用类时取展示文本（关联值是 { text, recordIds }，人员值是人员对象数组） */
@@ -2159,8 +2228,11 @@ export function DocForm({
     try {
       let data = await fetchDocFillData(meta, contractId);
       // 首次读取时客户关联可能因元信息/记录冷读而取空（并非真的未关联客户）：
-      // 强制刷新元信息缓存后重读一次，避免把「未就绪」误报成「合同未关联客户」。仅重试一次。
-      if (needCustomer && !data.hasHop2 && !data.hop2Error) {
+      // 「未就绪」含两类——客户关联单元格为空、或客户表 id 尚未派生（hop2Error=CUSTOMER_NOT_READY）。
+      // 二者都先强制刷新元信息缓存后重读一次，避免把「未就绪」误报成「合同未关联客户」。仅重试一次。
+      const notReady =
+        !data.hop2Error || data.hop2Error === CUSTOMER_NOT_READY;
+      if (needCustomer && !data.hasHop2 && notReady) {
         clearMetaCache();
         const fresh = await loadDocMeta(doc, fields);
         if (fresh.customerTableId) {
@@ -2523,9 +2595,10 @@ export function DocForm({
     const tableId = subTableId ?? (config.tableId as string);
     const rule = pickRuleOf(tableId, field.id);
     if (!rule) return null;
-    // 直连模式：触发字段本身是关联字段，候选即目标表整表记录，不再依赖客户档案
+    // 直连模式：触发字段本身是关联字段，候选按「归属字段 contains 当前客户」正向反查收窄
     const direct = !rule.sourceFieldId;
-    const candidates = direct ? [] : pickCandidatesOf(row, rule);
+    const candidates = pickCandidatesOf(row, rule);
+    const narrowed = candidates.length > 0;
     const customerId = row.sourceData?.hop2RecordId ?? '';
     const isLinkField = isLinkType(field.type) && !!field.linkTableId;
     const canCreate = !direct && !!rule.allowCreate;
@@ -2556,14 +2629,16 @@ export function DocForm({
           <LinkFieldSelect
             single
             tableId={field.linkTableId as string}
-            recordIds={direct ? undefined : candidates.map((c) => c.id)}
+            recordIds={candidates.map((c) => c.id)}
             value={Array.isArray(value) ? value.map(String) : []}
-            disabled={direct ? saving : !customerId}
+            disabled={saving || !customerId || (!canCreate && !narrowed)}
             placeholder={
-              direct
-                ? `搜索并选择${field.name}`
-                : customerId && !candidates.length
-                  ? `该客户暂无可选${field.name}，可新建`
+              !customerId
+                ? '请先选择合同'
+                : !narrowed
+                  ? canCreate
+                    ? `该客户暂无可选${field.name}，可新建`
+                    : `该客户暂无可选${field.name}`
                   : undefined
             }
             onChange={(ids) => {

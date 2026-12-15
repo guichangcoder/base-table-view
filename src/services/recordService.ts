@@ -506,6 +506,63 @@ export interface LinkCandidate {
   hint?: string;
 }
 
+/**
+ * 反查「某关联字段指向指定记录」的所有记录 id（正向收窄候选）。
+ * 例：客户联系人表「所属客户」contains 当前客户 id → 返回该客户下的联系人记录 id。
+ * 宿主不支持关联字段筛选时，退化为分页扫描本地按关联单元格值匹配（不返回全表）。
+ */
+export async function listRecordIdsByLink(
+  tableId: string,
+  fieldId: string,
+  recordId: string,
+  maxPages = 20,
+): Promise<string[]> {
+  const target = String(recordId ?? '').trim();
+  if (!tableId || !fieldId || !target) return [];
+  const fields = await listFieldsCached(tableId);
+  const field = fields.find((f) => f.id === fieldId);
+  if (!field) return [];
+
+  try {
+    const ids: string[] = [];
+    let pageToken: number | undefined;
+    for (let i = 0; i < maxPages; i += 1) {
+      const page = await listRecords(tableId, {
+        pageSize: MAX_PAGE_SIZE,
+        ...(typeof pageToken === 'number' ? { pageToken } : {}),
+        filterItems: [{ fieldId, operator: 'contains', value: target }],
+        fields,
+      });
+      page.records.forEach((r) => {
+        if (!ids.includes(r.recordId)) ids.push(r.recordId);
+      });
+      if (!page.hasMore || typeof page.pageToken !== 'number') break;
+      pageToken = page.pageToken;
+    }
+    return ids;
+  } catch (e) {
+    console.warn('[recordService] 关联字段筛选反查失败，回退本地扫描:', e);
+  }
+
+  const ids: string[] = [];
+  let pageToken: number | undefined;
+  for (let i = 0; i < maxPages; i += 1) {
+    const page = await listRecords(tableId, {
+      pageSize: MAX_PAGE_SIZE,
+      ...(typeof pageToken === 'number' ? { pageToken } : {}),
+      fields,
+    });
+    page.records.forEach((r) => {
+      if (extractLinkIds(r.fields[fieldId]).includes(target) && !ids.includes(r.recordId)) {
+        ids.push(r.recordId);
+      }
+    });
+    if (!page.hasMore || typeof page.pageToken !== 'number') break;
+    pageToken = page.pageToken;
+  }
+  return ids;
+}
+
 /** 关联表展示字段缓存：远程搜索每次都要取标题字段，避免重复请求元信息 */
 const displayFieldCache = new Map<string, FieldMetaLite>();
 

@@ -219,6 +219,12 @@ export interface RelatedPickRule {
   sourceFieldId?: string;
   /** 来源记录所在数据表 id：直连模式 = 触发字段的 linkTableId；旧链路 = sourceFieldId 的 linkTableId */
   sourceTableId: string;
+  /**
+   * 正向收窄的归属关联字段 id：候选表（sourceTableId）上指向「客户档案」的关联字段（如「所属客户」）。
+   * 运行时据此按当前客户 id 反查候选，把可选范围收窄到当前客户关联的记录。
+   * 留空时由自动识别按 linkTableId==客户表id 推导。
+   */
+  matchFieldId?: string;
   /** 新建记录时写入的「目标表指向客户档案」的关联字段 id */
   backLinkFieldId?: string;
   /** 新建弹窗可由管理员勾选的字段 id */

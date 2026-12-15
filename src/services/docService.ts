@@ -267,6 +267,12 @@ export interface DocSourceData {
 }
 
 /**
+ * 「客户关联尚未就绪」的标记：配置了客户关联字段但客户表 id 还没从字段元信息派生出来
+ * （合同表字段冷读）。据此与「合同确实未关联客户」区分，交由调用方刷新元信息后重试一次。
+ */
+export const CUSTOMER_NOT_READY = '客户关联字段尚未就绪';
+
+/**
  * 读取合同记录及其关联的客户记录字段原始值。
  * 合同记录读不到会抛出（合同无效/无权限）；客户信息取不到只置 hasHop2=false（EX2/EX3）。
  */
@@ -290,7 +296,7 @@ export async function fetchDocFillData(
       hop1Display,
       hop2Count: 0,
       hasHop2: false,
-      hop2Error: '客户关联字段尚未就绪',
+      hop2Error: CUSTOMER_NOT_READY,
     };
   }
 
