@@ -519,20 +519,27 @@ export function RecordButton({
       ? http?.disableHint?.trim() || '当前状态不可点击'
       : '';
 
-  return (
+  const inner = (
+    <span style={{ display: 'inline-flex' }}>
+      <Button
+        className="record-button"
+        theme="solid"
+        disabled={blocked}
+        loading={busy}
+        style={blocked ? undefined : { background: bg, borderColor: bg, color: '#fff' }}
+        onClick={() => void handleClick()}
+      >
+        {text}
+      </Button>
+    </span>
+  );
+
+  // 无受限原因（tip 为空）时不挂 Tooltip：Semi 对空内容仍会弹出空气泡
+  return tip ? (
     <Tooltip content={tip} position="top">
-      <span style={{ display: 'inline-flex' }}>
-        <Button
-          className="record-button"
-          theme="solid"
-          disabled={blocked}
-          loading={busy}
-          style={blocked ? undefined : { background: bg, borderColor: bg, color: '#fff' }}
-          onClick={() => void handleClick()}
-        >
-          {text}
-        </Button>
-      </span>
+      {inner}
     </Tooltip>
+  ) : (
+    inner
   );
 }
