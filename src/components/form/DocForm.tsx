@@ -844,6 +844,18 @@ export function DocForm({
         .finally(() => {
           if (alive) setSubsLoading(false);
         });
+      // 编辑态同样按记录里的合同载入来源上下文：关联记录取值的候选与带出依赖它
+      // （仅作为候选/带出上下文，不重算历史值，故不改 auto / derive）
+      if (base.contractId) {
+        fetchDocFillData(meta, base.contractId)
+          .then((data) => {
+            if (!alive) return;
+            setRows((prev) =>
+              prev.map((r) => (r.key === base.key ? { ...r, sourceData: data } : r)),
+            );
+          })
+          .catch(() => {});
+      }
       return () => {
         alive = false;
       };
