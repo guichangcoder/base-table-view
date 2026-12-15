@@ -1,10 +1,10 @@
 import { useEffect, useMemo, useState } from 'react';
-import { Banner, Button, Modal, Select, Spin, Tag, Toast } from '@douyinfe/semi-ui';
+import { Banner, Button, Modal, Popover, Select, Spin, Tag, Toast } from '@douyinfe/semi-ui';
 import { emptyConfig, type FieldMetaLite, type PluginData, type TableMetaLite } from '../../types';
 import { getBase, getBaseName, getBaseToken, selectBase } from '../../services/appContext';
 import { listFields, listTables } from '../../services/baseService';
 import { MAX_CUSTOM_CONFIG_BYTES, saveConfig, type ConfigSource } from '../../services/configService';
-import { estimateConfigBytes, serializeConfig } from '../../services/configSize';
+import { breakdownConfigBytes, serializeConfig } from '../../services/configSize';
 import { syncConfig } from '../../utils/configOps';
 import { BasePicker } from './BasePicker';
 import { SettingsSection } from './SettingsSection';
@@ -189,14 +189,21 @@ export function ConfigPanel({ initial, source, droppedForeign, onSaved }: Props)
   // 实时估算落盘体积：与 saveConfig 同一套瘦身规则，提前暴露 10240 字节上限风险。
   // saveConfig 会把 baseToken 与 baseId 一并落盘（无 token 时 baseId 取 token），这里同口径计入，避免低估。
   const persistedBaseId = config.baseId || baseToken;
-  const configBytes = useMemo(
-    () => estimateConfigBytes(serializeConfig({ ...config, baseToken, baseId: persistedBaseId })),
+  const sizeBreakdown = useMemo(
+    () =>
+      breakdownConfigBytes(
+        serializeConfig({ ...config, baseToken, baseId: persistedBaseId }),
+      ),
     [config, baseToken, persistedBaseId],
   );
+  const configBytes = sizeBreakdown.total;
   const sizeRatio = configBytes / MAX_CUSTOM_CONFIG_BYTES;
   const sizePercent = Math.round(sizeRatio * 100);
   const sizeKb = (configBytes / 1024).toFixed(1);
   const sizeColor = sizeRatio >= 1 ? 'red' : sizeRatio >= 0.8 ? 'orange' : 'green';
+  /** 字节展示：超过 1 KB 用 KB，便于对照 10 KB 上限 */
+  const sizeText = (bytes: number) =>
+    bytes >= 1024 ? `${(bytes / 1024).toFixed(1)} KB` : `${bytes} B`;
 
   return (
     <div className="cfg">
@@ -208,9 +215,34 @@ export function ConfigPanel({ initial, source, droppedForeign, onSaved }: Props)
           </p>
         </div>
         <div className="cfg-header-actions">
-          <Tag color={sizeColor} size="large">
-            配置体积 {sizeKb} KB / 10 KB（{sizePercent}%）
-          </Tag>
+          <Popover
+            trigger="hover"
+            position="bottomRight"
+            content={
+              <div className="cfg-size">
+                <div className="cfg-size-head">
+                  配置体积分块明细 · 共 {sizeText(configBytes)}（{sizePercent}%）
+                </div>
+                {sizeBreakdown.parts.map((part) => (
+                  <div key={part.key} className="cfg-size-row">
+                    <span className="cfg-size-label" title={part.label}>
+                      {part.label}
+                    </span>
+                    <span className="cfg-size-bar">
+                      <i style={{ width: `${Math.round((part.bytes / configBytes) * 100)}%` }} />
+                    </span>
+                    <span className="cfg-size-bytes">
+                      {sizeText(part.bytes)} · {Math.round((part.bytes / configBytes) * 100)}%
+                    </span>
+                  </div>
+                ))}
+              </div>
+            }
+          >
+            <Tag color={sizeColor} size="large">
+              配置体积 {sizeKb} KB / 10 KB（{sizePercent}%）
+            </Tag>
+          </Popover>
           <Tag color={source === 'dashboard' ? 'green' : 'grey'} size="large">
             {SOURCE_LABEL[source]}
           </Tag>
@@ -243,8 +275,8 @@ export function ConfigPanel({ initial, source, droppedForeign, onSaved }: Props)
           }
           description={
             sizeRatio >= 1
-              ? `当前 ${configBytes} 字节（${sizePercent}%），保存会被拒绝。请精简分组数量、字段规则或关联展示配置。`
-              : `当前 ${sizeKb} KB（${sizePercent}%），超过上限后该插件将无法保存配置。建议精简分组或字段配置。`
+              ? `当前 ${configBytes} 字节（${sizePercent}%），保存会被拒绝。请精简分组数量、字段规则或关联展示配置（悬停顶部「配置体积」标签可看各模块占用）。`
+              : `当前 ${sizeKb} KB（${sizePercent}%），超过上限后该插件将无法保存配置。建议精简分组或字段配置（悬停顶部「配置体积」标签可看各模块占用）。`
           }
           className="cfg-banner"
           closeIcon={null}

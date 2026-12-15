@@ -1915,7 +1915,7 @@ export function DocSection({ config, fields, tables, onChange }: Props) {
                           </Tag>
                         )}
                       </div>
-                      {rule.sourceFieldId ? (
+                      {directTrigger || rule.sourceFieldId ? (
                         <div className="pick-rule-line pick-rule-create">
                           <span className="cfg-hint">允许新建</span>
                           <Switch

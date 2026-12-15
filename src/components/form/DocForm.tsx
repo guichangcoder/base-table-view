@@ -1976,15 +1976,18 @@ export function DocForm({
           ? {
               ...prev,
               backLinkFieldId,
-              linkBack: backLinkFieldId
-                ? undefined
-                : {
-                    tableId: customerTableId,
-                    recordId: customerRecordId,
-                    fieldId: rule.sourceFieldId ?? '',
-                    targetTableId: rule.sourceTableId,
-                    appendRecordIds: existing,
-                  },
+              // 目标表没有回写字段时，改为新建后更新客户档案的反向关联字段；
+              // 直连模式没有客户档案反向关联字段可用，只能放弃回写（新建记录仅落目标表）
+              linkBack:
+                backLinkFieldId || !rule.sourceFieldId
+                  ? undefined
+                  : {
+                      tableId: customerTableId,
+                      recordId: customerRecordId,
+                      fieldId: rule.sourceFieldId,
+                      targetTableId: rule.sourceTableId,
+                      appendRecordIds: existing,
+                    },
             }
           : prev,
       );
@@ -2626,7 +2629,7 @@ export function DocForm({
     const narrowed = candidates.length > 0;
     const customerId = row.sourceData?.hop2RecordId ?? '';
     const isLinkField = isLinkType(field.type) && !!field.linkTableId;
-    const canCreate = !direct && !!rule.allowCreate;
+    const canCreate = !!rule.allowCreate;
     const onCreate = canCreate
       ? () => void openPickDraftForm(row, subTableId, subKey, field, rule, isLinkField ? 'link' : 'text')
       : undefined;
@@ -2671,12 +2674,8 @@ export function DocForm({
               const id = Array.isArray(ids) ? String(ids[0] ?? '') : '';
               handlePickSelect(row, field, rule, id, subTableId, subKey);
             }}
-            drafts={
-              direct
-                ? undefined
-                : draftOptionsOf(field.linkTableId as string, customerId ? [customerId] : [])
-            }
-            onCreate={direct ? undefined : onCreate}
+            drafts={draftOptionsOf(field.linkTableId as string, customerId ? [customerId] : [])}
+            onCreate={onCreate}
             createText={`新建${field.name}`}
             createDisabled={!customerId || saving}
           />

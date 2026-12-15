@@ -210,6 +210,57 @@ h4 {
   margin: 0 auto 12px;
 }
 
+/* 配置体积分块诊断（悬停顶部体积标签） */
+.cfg-size {
+  width: 420px;
+  padding: 2px 0;
+}
+
+.cfg-size-head {
+  margin-bottom: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--c-text);
+}
+
+.cfg-size-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 2px 0;
+  font-size: 12px;
+  color: var(--c-text-2);
+}
+
+.cfg-size-label {
+  flex: 0 0 190px;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.cfg-size-bar {
+  flex: 1 1 auto;
+  height: 6px;
+  overflow: hidden;
+  background: #f0f1f3;
+  border-radius: 3px;
+}
+
+.cfg-size-bar i {
+  display: block;
+  height: 100%;
+  background: #3370ff;
+  border-radius: 3px;
+}
+
+.cfg-size-bytes {
+  flex: 0 0 92px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  color: var(--c-text-3);
+}
+
 .cfg-card {
   max-width: 1080px;
   margin: 0 auto 16px;

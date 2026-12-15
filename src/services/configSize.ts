@@ -35,6 +35,90 @@ export function estimateConfigBytes(data: unknown): number {
   }
 }
 
+/** 体积分块诊断结果中的一项：某模块落盘占用 */
+export interface ConfigSizePart {
+  /** 模块标识；单据子模块以 `doc.xxx` 出现 */
+  key: string;
+  label: string;
+  bytes: number;
+}
+
+export interface ConfigSizeBreakdown {
+  /** 整体落盘体节（与 estimateConfigBytes 同口径） */
+  total: number;
+  /** 各模块占用，按体积从大到小排序 */
+  parts: ConfigSizePart[];
+}
+
+/** 单个模块的落盘字节数（含键名，和整体统计口径一致） */
+function partBytes(key: string, value: unknown): number {
+  if (value === undefined || value === null) return 0;
+  return estimateConfigBytes({ [key]: value });
+}
+
+/**
+ * 配置体积分块诊断：对已瘦身序列化的配置按模块统计落盘字节数，
+ * 用于定位「哪一块吃掉了 10240 字节预算」。
+ */
+export function breakdownConfigBytes(data: PluginData): ConfigSizeBreakdown {
+  const parts: ConfigSizePart[] = [];
+  const push = (key: string, label: string, bytes: number) => {
+    if (bytes > 0) parts.push({ key, label, bytes });
+  };
+
+  push(
+    'base',
+    '基础信息（版本 / 多维表格 / 数据表）',
+    estimateConfigBytes({
+      version: data.version,
+      baseToken: data.baseToken,
+      baseId: data.baseId,
+      tableId: data.tableId,
+    }),
+  );
+  push('groups', `分组（${data.groups.length} 组）`, partBytes('groups', data.groups));
+  push('fields', `字段规则（${data.fields.length} 项）`, partBytes('fields', data.fields));
+  push(
+    'filters',
+    `筛选 / 搜索字段（${data.filterFieldIds.length + data.searchFieldIds.length} 项）`,
+    estimateConfigBytes({
+      filterFieldIds: data.filterFieldIds,
+      searchFieldIds: data.searchFieldIds,
+    }),
+  );
+  push('links', `关联展示（${data.links.length} 项）`, partBytes('links', data.links));
+
+  const doc = data.doc;
+  if (doc) {
+    push('doc', '单据配置（合计）', partBytes('doc', doc));
+    push('doc.main', '　主表带出映射', partBytes('main', doc.main));
+    push('doc.subs', `　子表配置（${(doc.subs ?? []).length} 张，含子表带出映射）`, partBytes('subs', doc.subs));
+    push(
+      'doc.linkRules',
+      `　子表级联规则（${(doc.linkRules ?? []).length} 条）`,
+      partBytes('linkRules', doc.linkRules),
+    );
+    push(
+      'doc.userRules',
+      `　人员字段来源（${(doc.userRules ?? []).length} 条）`,
+      partBytes('userRules', doc.userRules),
+    );
+    push(
+      'doc.relatedPickRules',
+      `　关联记录取值（${(doc.relatedPickRules ?? []).length} 条）`,
+      partBytes('relatedPickRules', doc.relatedPickRules),
+    );
+    push(
+      'doc.inferRules',
+      `　组合推断规则（${(doc.inferRules ?? []).length} 条，含内置对照行）`,
+      partBytes('inferRules', doc.inferRules),
+    );
+  }
+
+  parts.sort((a, b) => b.bytes - a.bytes);
+  return { total: estimateConfigBytes(data), parts };
+}
+
 const HTTP_BODY_FORMATS: HttpBodyFormat[] = ['json', 'urlencoded', 'text'];
 
 /** 禁用条件支持的运算符（复用筛选条件集合） */
