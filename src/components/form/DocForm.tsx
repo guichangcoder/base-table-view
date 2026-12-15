@@ -670,8 +670,33 @@ export function DocForm({
         });
       });
     });
+
+    // 主表上直接指向外部表的关联字段（如主表·对接人 → 客户联系人表 / 客户地址表）：
+    // 直连模式，选中记录即按同名字段带出；排除指向主表 / 合同表 / 客户表 / 子表的结构性关联。
+    const subIds = new Set((meta?.subMetas ?? []).map((sm) => sm.tableId));
+    const isExternal = (id: string) =>
+      !!id &&
+      id !== config.tableId &&
+      id !== meta?.contractTableId &&
+      id !== meta?.customerTableId &&
+      !subIds.has(id);
+    const mainTableId = config.tableId;
+    if (mainTableId) {
+      fields.forEach((f) => {
+        if (!isLinkType(f.type) || !f.linkTableId || f.id === doc?.contractFieldId) return;
+        if (!isExternal(f.linkTableId)) return;
+        // 已解析出映射的字段按映射处理，避免覆盖管理员意图
+        if (mainPairs.some((p) => p.to.id === f.id)) return;
+        out.push({
+          tableId: mainTableId,
+          fieldId: f.id,
+          sourceTableId: f.linkTableId,
+          allowCreate: true,
+        });
+      });
+    }
     return out;
-  }, [mainPairs, subResolution, config.tableId, meta]);
+  }, [mainPairs, subResolution, config.tableId, meta, fields, doc?.contractFieldId]);
 
   /** 显式规则覆盖自动识别结果；触发字段为关联字段时强制走直连模式 */
   const allPickRules = useMemo<RelatedPickRule[]>(() => {

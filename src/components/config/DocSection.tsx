@@ -42,6 +42,17 @@ interface SubDropHint {
   gap: number;
 }
 
+/**
+ * 配置面板中的一条「关联记录取值」规则。
+ * index ≥ 0 表示已写入 doc.relatedPickRules 的规则行；
+ * index = -1（persisted=false）表示按表字段自动检测出的规则行，首次编辑时才落盘。
+ */
+interface PickRuleEntry {
+  rule: RelatedPickRule;
+  index: number;
+  persisted: boolean;
+}
+
 interface SourceGroup {
   src: DocSource;
   label: string;
@@ -394,9 +405,54 @@ export function DocSection({ config, fields, tables, onChange }: Props) {
 
   /** 关联记录取值规则与目标表字段 */
   const pickRules = doc.relatedPickRules ?? [];
+
+  /**
+   * 自动检测：主表 / 子表上指向「外部表」（客户联系人表、客户地址表等）的关联字段。
+   * 排除结构性关联（指向主表、合同表、客户表、其它子表）与合同字段本身，预填为直连规则。
+   */
+  const detectedRules = useMemo<RelatedPickRule[]>(() => {
+    const subIds = new Set(subs.map((s) => s.tableId).filter(Boolean));
+    const isExternal = (id: string) =>
+      !!id &&
+      id !== config.tableId &&
+      id !== contractTableId &&
+      id !== customerTableId &&
+      !subIds.has(id);
+    const out: RelatedPickRule[] = [];
+    const scan = (tableId: string, ownerFields: FieldMetaLite[], linkFieldId?: string) => {
+      ownerFields.forEach((f) => {
+        if (!isLinkType(f.type) || !f.linkTableId) return;
+        if (f.id === doc.contractFieldId) return;
+        if (f.id === linkFieldId) return;
+        if (!isExternal(f.linkTableId)) return;
+        out.push({ tableId, fieldId: f.id, sourceTableId: f.linkTableId, createFieldIds: [] });
+      });
+    };
+    if (config.tableId) scan(config.tableId, fields);
+    subs.forEach((s) => {
+      if (s.tableId) scan(s.tableId, subFieldMap[s.tableId] ?? [], s.linkFieldId);
+    });
+    return out;
+  }, [fields, subs, subFieldMap, config.tableId, doc.contractFieldId, contractTableId, customerTableId]);
+
+  /** 配置面板展示的规则：已持久化规则 + 自动检测出的补集（未持久化行 index = -1） */
+  const mergedRules = useMemo<PickRuleEntry[]>(() => {
+    const persistedKeys = new Set(pickRules.map((r) => `${r.tableId}:${r.fieldId}`));
+    const entries: PickRuleEntry[] = pickRules.map((rule, index) => ({
+      rule,
+      index,
+      persisted: true,
+    }));
+    detectedRules.forEach((rule) => {
+      if (persistedKeys.has(`${rule.tableId}:${rule.fieldId}`)) return;
+      entries.push({ rule, index: -1, persisted: false });
+    });
+    return entries;
+  }, [pickRules, detectedRules]);
+
   const pickSourceKey = useMemo(() => {
     const ids = new Set<string>();
-    pickRules.forEach((r) => {
+    mergedRules.forEach(({ rule: r }) => {
       if (r.sourceTableId) ids.add(r.sourceTableId);
       // 直连模式来源表 = 触发关联字段指向的表，一并加载其字段
       const owner = r.tableId === config.tableId ? fields : subFieldMap[r.tableId] ?? [];
@@ -404,7 +460,7 @@ export function DocSection({ config, fields, tables, onChange }: Props) {
       if (t && isLinkType(t.type) && t.linkTableId) ids.add(t.linkTableId);
     });
     return Array.from(ids).sort().join('|');
-  }, [pickRules, fields, subFieldMap, config.tableId]);
+  }, [mergedRules, fields, subFieldMap, config.tableId]);
 
   useEffect(() => {
     const ids = pickSourceKey.split('|').filter(Boolean);
@@ -560,16 +616,23 @@ export function DocSection({ config, fields, tables, onChange }: Props) {
     updateSub(index, { hiddenFieldIds: Array.from(hidden), required });
   };
 
-  /** 关联记录取值规则：增删改 */
+  /** 关联记录取值规则：增删改（自动检测行首次编辑时才落盘） */
   const patchPickRules = (list: RelatedPickRule[]) =>
     onChange(updateDoc(config, { relatedPickRules: list }));
 
-  const updatePickRule = (index: number, patch: Partial<RelatedPickRule>) => {
-    patchPickRules(pickRules.map((r, i) => (i === index ? { ...r, ...patch } : r)));
+  /** 编辑规则：已持久化行就地更新；自动检测行（未落盘）落盘后再更新（按表+字段定位，避免闭包过期） */
+  const patchRule = (entry: PickRuleEntry, patch: Partial<RelatedPickRule>) => {
+    const hit = pickRules.findIndex(
+      (r) => r.tableId === entry.rule.tableId && r.fieldId === entry.rule.fieldId,
+    );
+    if (hit >= 0) patchPickRules(pickRules.map((r, i) => (i === hit ? { ...r, ...patch } : r)));
+    else patchPickRules([...pickRules, { ...entry.rule, ...patch }]);
   };
 
-  const removePickRule = (index: number) => {
-    patchPickRules(pickRules.filter((_, i) => i !== index));
+  /** 删除规则：自动检测行未落盘，无需删除 */
+  const removeRule = (entry: PickRuleEntry) => {
+    if (entry.index < 0) return;
+    patchPickRules(pickRules.filter((_, i) => i !== entry.index));
   };
 
   const addPickRule = () => {
@@ -1624,6 +1687,8 @@ export function DocSection({ config, fields, tables, onChange }: Props) {
                         默认按主表字段同名自动带出，可逐项改为主表 / 合同 / 客户字段（含查找引用等只读字段、关联字段取其展示文本）或不带出；
                         多值来源配到单选目标时，每个值生成一行。子表上指向客户档案的关联字段（如「合同客户名称」）
                         可指定来源为「合同：客户关联字段」，选中合同后自动带出客户，并允许在子表内手动改选。
+                        子表上指向「客户联系人表 / 客户地址表」的关联字段（如「对接人 / 客户地址」）不要在此配置，
+                        请在下方「关联记录取值」区内选择其来源字段与需带出的字段映射。
                       </span>
                       {customerLinkTarget && doc.customerFieldId && !customerMapped ? (
                         <Button
@@ -1701,7 +1766,13 @@ export function DocSection({ config, fields, tables, onChange }: Props) {
               </span>
             </div>
             <>
-                {pickRules.map((rule, idx) => {
+                {mergedRules.length === 0 ? (
+                  <div className="cfg-hint">
+                    未检测到指向外部表（客户联系人表 / 客户地址表等）的关联字段，可手动「添加关联记录取值规则」。
+                  </div>
+                ) : null}
+                {mergedRules.map((entry) => {
+                  const { rule } = entry;
                   const isMain = rule.tableId === config.tableId;
                   const subCfg = subs.find((s) => s.tableId === rule.tableId);
                   const ownerFields = isMain ? fields : subFieldMap[rule.tableId] ?? [];
@@ -1732,7 +1803,7 @@ export function DocSection({ config, fields, tables, onChange }: Props) {
                     )
                     .map((f) => ({ label: f.name, value: f.id }));
                   return (
-                    <div className="pick-rule-row" key={`pick-${idx}`}>
+                    <div className="pick-rule-row" key={`pick-${rule.tableId}-${rule.fieldId}`}>
                       <div className="pick-rule-line">
                         <Select
                           size="small"
@@ -1750,7 +1821,7 @@ export function DocSection({ config, fields, tables, onChange }: Props) {
                               })),
                           ]}
                           onChange={(v) =>
-                            updatePickRule(idx, {
+                            patchRule(entry, {
                               tableId: String(v ?? ''),
                               fieldId: '',
                               sourceFieldId: '',
@@ -1775,7 +1846,7 @@ export function DocSection({ config, fields, tables, onChange }: Props) {
                             const fid = String(v ?? '');
                             const f = localFields.find((x) => x.id === fid);
                             const direct = !!f && isLinkType(f.type) && !!f.linkTableId;
-                            updatePickRule(idx, {
+                            patchRule(entry, {
                               fieldId: fid,
                               sourceFieldId: '',
                               sourceTableId: direct ? (f.linkTableId as string) : '',
@@ -1802,7 +1873,7 @@ export function DocSection({ config, fields, tables, onChange }: Props) {
                                 value: f.id,
                               }))}
                               onChange={(v) =>
-                                updatePickRule(idx, { matchFieldId: String(v ?? '') })
+                                patchRule(entry, { matchFieldId: String(v ?? '') })
                               }
                             />
                           </>
@@ -1818,7 +1889,7 @@ export function DocSection({ config, fields, tables, onChange }: Props) {
                             onChange={(v) => {
                               const sourceId = String(v ?? '');
                               const sourceField = customerFields.find((f) => f.id === sourceId);
-                              updatePickRule(idx, {
+                              patchRule(entry, {
                                 sourceFieldId: sourceId,
                                 sourceTableId: sourceField?.linkTableId ?? '',
                                 backLinkFieldId: undefined,
@@ -1829,14 +1900,20 @@ export function DocSection({ config, fields, tables, onChange }: Props) {
                             }}
                           />
                         )}
-                        <Button
-                          size="small"
-                          theme="borderless"
-                          type="danger"
-                          onClick={() => removePickRule(idx)}
-                        >
-                          删除
-                        </Button>
+                        {entry.persisted ? (
+                          <Button
+                            size="small"
+                            theme="borderless"
+                            type="danger"
+                            onClick={() => removeRule(entry)}
+                          >
+                            删除
+                          </Button>
+                        ) : (
+                          <Tag size="small" color="blue">
+                            自动识别
+                          </Tag>
+                        )}
                       </div>
                       {rule.sourceFieldId ? (
                         <div className="pick-rule-line pick-rule-create">
@@ -1845,7 +1922,7 @@ export function DocSection({ config, fields, tables, onChange }: Props) {
                             size="small"
                             checked={!!rule.allowCreate}
                             onChange={(v) =>
-                              updatePickRule(idx, {
+                              patchRule(entry, {
                                 allowCreate: !!v,
                                 ...(v ? {} : { createFieldIds: [], requiredFieldIds: [] }),
                               })
@@ -1863,7 +1940,7 @@ export function DocSection({ config, fields, tables, onChange }: Props) {
                                   value: f.id,
                                 }))}
                                 onChange={(v) =>
-                                  updatePickRule(idx, { backLinkFieldId: String(v ?? '') })
+                                  patchRule(entry, { backLinkFieldId: String(v ?? '') })
                                 }
                               />
                               <Select
@@ -1874,7 +1951,7 @@ export function DocSection({ config, fields, tables, onChange }: Props) {
                                 placeholder="新建弹窗可填字段"
                                 optionList={createOptions}
                                 onChange={(v) =>
-                                  updatePickRule(idx, {
+                                  patchRule(entry, {
                                     createFieldIds: (Array.isArray(v) ? v : []).map(String),
                                   })
                                 }
@@ -1887,7 +1964,7 @@ export function DocSection({ config, fields, tables, onChange }: Props) {
                                 placeholder="新建弹窗必填字段"
                                 optionList={createOptions}
                                 onChange={(v) =>
-                                  updatePickRule(idx, {
+                                  patchRule(entry, {
                                     requiredFieldIds: (Array.isArray(v) ? v : []).map(String),
                                   })
                                 }
@@ -1914,7 +1991,7 @@ export function DocSection({ config, fields, tables, onChange }: Props) {
                               )
                               .map((f) => ({ label: f.name, value: f.id }));
                             const setInherit = (list: Array<{ to: string; from: string }>) =>
-                              updatePickRule(idx, { inheritFields: list });
+                              patchRule(entry, { inheritFields: list });
                             return (
                               <>
                                 <div className="pick-rule-line pick-rule-create">
@@ -1928,7 +2005,7 @@ export function DocSection({ config, fields, tables, onChange }: Props) {
                                   </Button>
                                 </div>
                                 {inherit.map((item, i) => (
-                                  <div className="pick-rule-line" key={`inherit-${idx}-${i}`}>
+                                  <div className="pick-rule-line" key={`inherit-${rule.tableId}-${rule.fieldId}-${i}`}>
                                     <Select
                                       size="small"
                                       className="pick-rule-backlink"
