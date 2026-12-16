@@ -13,6 +13,7 @@ import type {
   UserFieldRule,
 } from '../../types';
 import { uid, visibleFieldIds } from '../../utils/configOps';
+import { toneOf } from '../../utils/palette';
 import { fieldLabel } from '../../utils/validator';
 import {
   buildFieldValue,
@@ -557,6 +558,39 @@ export function DocForm({
       .map((id) => fieldMap.get(id))
       .filter((f): f is FieldMetaLite => !!f && !f.unsupported && isEditableType(f.type));
   }, [config, cfgMap, fieldMap, doc?.contractFieldId, doc?.main, explicitPickRules]);
+
+  /**
+   * 主表字段按后台「分组与布局」排版：分组名称 / 颜色 / 列数 / 分组顺序 / 组内顺序与配置一致，
+   * 新增态与编辑态共用这一套区块。
+   * 未加入分组、但被带出映射或关联记录取值追加进来的字段，在末尾单独成一个区块，保证仍然可见。
+   */
+  const mainBlocks = useMemo(() => {
+    const shown = new Set(mainDisplay.map((f) => f.id));
+    const blocks = config.groups
+      .map((g) => ({
+        key: g.id,
+        name: g.name,
+        color: g.color,
+        columns: g.columns,
+        fields: visibleFieldIds(config, g)
+          .filter((id) => shown.has(id))
+          .map((id) => fieldMap.get(id))
+          .filter((f): f is FieldMetaLite => !!f),
+      }))
+      .filter((b) => b.fields.length > 0);
+    const grouped = new Set(blocks.flatMap((b) => b.fields.map((f) => f.id)));
+    const extra = mainDisplay.filter((f) => !grouped.has(f.id));
+    if (extra.length) {
+      blocks.push({
+        key: '__extra__',
+        name: '其他信息',
+        color: '#646a73',
+        columns: COLS,
+        fields: extra,
+      });
+    }
+    return blocks;
+  }, [config, fieldMap, mainDisplay]);
 
   /** 每张子表的可填字段 */
   const subTargetMap = useMemo(() => {
@@ -3255,182 +3289,197 @@ export function DocForm({
                     <Banner type="warning" description={row.fillError} closeIcon={null} />
                   ) : null}
 
-                  <div className={`form-grid cols-${COLS}`}>
-                    {mainDisplay.map((field) => {
-                      const cfg = cfgMap.get(field.id);
-                      const auto = row.auto[field.id] !== undefined;
-                      // 配置中关闭「可编辑」的字段：与「自动带出」一样按只读渲染，不给录入控件
-                      const readonly = cfg?.readonly === true;
-                      // 「仅带出」字段在编辑态同样只展示历史值，不允许改动
-                      const onlyFill = !groupFieldIds.has(field.id);
-                      const pickRule = pickRuleOf(config.tableId, field.id);
-                      const inferRule = inferRuleOf(config.tableId, field.id);
-                      const manual = row.overrides?.[field.id] !== undefined;
-                      // 配置了关联记录取值 / 组合推断的字段，自动带出后仍可改选
-                      const locked =
-                        readonly || (!pickRule && !inferRule && (auto || (editing && onlyFill)));
-                      // 组合推断值（产品线 + 模组 → 产品系列）
-                      const inferred = inferRule ? inferOf(row, field.id) : undefined;
-                      const isMissing = !!missing[`${row.key}:${field.id}`];
-                      const required = config.fields.some(
-                        (c) => c.fieldId === field.id && c.required,
-                      );
-                      const userRule = userRuleOf(config.tableId, field.id);
-                      const mainResolved = mainPairs.find((p) => p.to.id === field.id);
-                      // 日期字段显示精度由字段配置决定
-                      const dateMode = cfg?.dateDisplay;
-                      // 单选 / 多选目标：来源值有但目标选项里没有同名选项时不写入，这里给出可见提示（选项未加载完不提示）
-                      const selectUnmatched =
-                        auto &&
-                        (field.type === FT.SingleSelect || field.type === FT.MultiSelect) &&
-                        optionsOf(config.tableId, field).length
-                          ? selectTargetValue(
-                              row.auto[field.id],
-                              field,
-                              optionsOf(config.tableId, field),
-                              mainResolved?.valueMap,
-                            ).unmatched
-                          : [];
-                      return (
-                        <div className={`form-item${isMissing ? ' missing' : ''}`} key={field.id}>
-                          <label className="form-label">
-                            {fieldLabel(field, cfg)}
-                            {required ? <i className="field-required">*</i> : null}
-                            {onlyFill && !pickRule && !inferRule ? (
-                              <Tag size="small" color="blue">
-                                仅带出
-                              </Tag>
-                            ) : null}
-                            {inferRule && !manual && inferred ? (
-                              <Tag size="small" color="green">
-                                推断
-                              </Tag>
-                            ) : null}
-                            {inheritedTargetOf(row, field.id) ? (
-                              <Tag size="small" color="cyan">
-                                已从联系人带出
-                              </Tag>
-                            ) : null}
-                          </label>
-                          {locked ? (
-                            <div className="form-readonly">
-                              {auto
-                                ? autoText(
+                  {mainBlocks.map((block) => {
+                    const tone = toneOf(block.color);
+                    return (
+                      <section
+                        className="form-group"
+                        key={block.key}
+                        style={{ background: tone.bg, borderColor: tone.border }}
+                      >
+                        <div className="form-group-head">
+                          <i className="group-block-bar" style={{ background: tone.color }} />
+                          <h3 style={{ color: tone.color }}>{block.name}</h3>
+                        </div>
+                        <div className={`form-grid cols-${block.columns}`}>
+                          {block.fields.map((field) => {
+                            const cfg = cfgMap.get(field.id);
+                            const auto = row.auto[field.id] !== undefined;
+                            // 配置中关闭「可编辑」的字段：与「自动带出」一样按只读渲染，不给录入控件
+                            const readonly = cfg?.readonly === true;
+                            // 「仅带出」字段在编辑态同样只展示历史值，不允许改动
+                            const onlyFill = !groupFieldIds.has(field.id);
+                            const pickRule = pickRuleOf(config.tableId, field.id);
+                            const inferRule = inferRuleOf(config.tableId, field.id);
+                            const manual = row.overrides?.[field.id] !== undefined;
+                            // 配置了关联记录取值 / 组合推断的字段，自动带出后仍可改选
+                            const locked =
+                              readonly || (!pickRule && !inferRule && (auto || (editing && onlyFill)));
+                            // 组合推断值（产品线 + 模组 → 产品系列）
+                            const inferred = inferRule ? inferOf(row, field.id) : undefined;
+                            const isMissing = !!missing[`${row.key}:${field.id}`];
+                            const required = config.fields.some(
+                              (c) => c.fieldId === field.id && c.required,
+                            );
+                            const userRule = userRuleOf(config.tableId, field.id);
+                            const mainResolved = mainPairs.find((p) => p.to.id === field.id);
+                            // 日期字段显示精度由字段配置决定
+                            const dateMode = cfg?.dateDisplay;
+                            // 单选 / 多选目标：来源值有但目标选项里没有同名选项时不写入，这里给出可见提示（选项未加载完不提示）
+                            const selectUnmatched =
+                              auto &&
+                              (field.type === FT.SingleSelect || field.type === FT.MultiSelect) &&
+                              optionsOf(config.tableId, field).length
+                                ? selectTargetValue(
                                     row.auto[field.id],
                                     field,
                                     optionsOf(config.tableId, field),
                                     mainResolved?.valueMap,
-                                    dateMode,
-                                  ) || '—'
-                                : onlyFill
-                                  ? displayText(
-                                      row.values[field.id],
-                                      field,
-                                      optionsOf(config.tableId, field),
-                                      userOptionsOf(config.tableId, field),
-                                      dateMode,
-                                    ) || '—'
-                                  : '—'}
-                              <Tag size="small" color={auto ? 'green' : 'grey'}>
-                                {auto ? '自动带出' : '只读'}
-                              </Tag>
-                              {selectUnmatched.length ? (
-                                <span
-                                  title={`目标选项中不存在：${selectUnmatched.join('、')}，提交时不会写入该字段`}
-                                >
-                                  <Tag size="small" color="orange">
-                                    选项未匹配
-                                  </Tag>
-                                </span>
-                              ) : null}
-                            </div>
-                          ) : pickRule ? (
-                            renderPickControl(
-                              row,
-                              undefined,
-                              undefined,
-                              field,
-                              mainValueOf(row, field),
-                              auto,
-                              manual,
-                              mainResolved?.src,
-                            )
-                          ) : inferRule ? (
-                            <>
-                              <FieldEditor
-                                field={field}
-                                value={
-                                  manual
-                                    ? row.overrides?.[field.id] ?? ''
-                                    : editing
-                                      ? row.values[field.id]
-                                      : selectTargetValue(
-                                          inferred ?? '',
+                                  ).unmatched
+                                : [];
+                            return (
+                              <div className={`form-item${isMissing ? ' missing' : ''}`} key={field.id}>
+                                <label className="form-label">
+                                  {fieldLabel(field, cfg)}
+                                  {required ? <i className="field-required">*</i> : null}
+                                  {onlyFill && !pickRule && !inferRule ? (
+                                    <Tag size="small" color="blue">
+                                      仅带出
+                                    </Tag>
+                                  ) : null}
+                                  {inferRule && !manual && inferred ? (
+                                    <Tag size="small" color="green">
+                                      推断
+                                    </Tag>
+                                  ) : null}
+                                  {inheritedTargetOf(row, field.id) ? (
+                                    <Tag size="small" color="cyan">
+                                      已从联系人带出
+                                    </Tag>
+                                  ) : null}
+                                </label>
+                                {locked ? (
+                                  <div className="form-readonly">
+                                    {auto
+                                      ? autoText(
+                                          row.auto[field.id],
                                           field,
                                           optionsOf(config.tableId, field),
-                                        ).value
-                                }
-                                onChange={(v) => setMainOverride(row.key, field.id, v)}
-                                options={optionsOf(config.tableId, field)}
-                                linkTableId={field.linkTableId}
-                                label={fieldLabel(field, cfgMap.get(field.id))}
-                                dateDisplay={cfg?.dateDisplay}
-                              />
-                              {!manual
-                                ? (() => {
-                                    const info = inferLookupOf(row, field.id);
-                                    if (!info || !info.keys.length) return null;
-                                    if (!info.hit) {
-                                      const cnt = info.table?.keys.length ?? 0;
-                                      const sim = similarKeys(info.table, info.keys);
-                                      return (
-                                        <div className="cfg-hint">
-                                          组合推断未在内置规则命中：来源键「
-                                          {info.keys.join('、')}」（
-                                          {cnt ? `内置规则共 ${cnt} 个键` : '内置规则行未配置'}
-                                          {sim.length ? `，相近键：${sim.join('、')}` : ''}
-                                          ）。请检查内置规则键或来源字段取值
-                                        </div>
-                                      );
+                                          mainResolved?.valueMap,
+                                          dateMode,
+                                        ) || '—'
+                                      : onlyFill
+                                        ? displayText(
+                                            row.values[field.id],
+                                            field,
+                                            optionsOf(config.tableId, field),
+                                            userOptionsOf(config.tableId, field),
+                                            dateMode,
+                                          ) || '—'
+                                        : '—'}
+                                    <Tag size="small" color={auto ? 'green' : 'grey'}>
+                                      {auto ? '自动带出' : '只读'}
+                                    </Tag>
+                                    {selectUnmatched.length ? (
+                                      <span
+                                        title={`目标选项中不存在：${selectUnmatched.join('、')}，提交时不会写入该字段`}
+                                      >
+                                        <Tag size="small" color="orange">
+                                          选项未匹配
+                                        </Tag>
+                                      </span>
+                                    ) : null}
+                                  </div>
+                                ) : pickRule ? (
+                                  renderPickControl(
+                                    row,
+                                    undefined,
+                                    undefined,
+                                    field,
+                                    mainValueOf(row, field),
+                                    auto,
+                                    manual,
+                                    mainResolved?.src,
+                                  )
+                                ) : inferRule ? (
+                                  <>
+                                    <FieldEditor
+                                      field={field}
+                                      value={
+                                        manual
+                                          ? row.overrides?.[field.id] ?? ''
+                                          : editing
+                                            ? row.values[field.id]
+                                            : selectTargetValue(
+                                                inferred ?? '',
+                                                field,
+                                                optionsOf(config.tableId, field),
+                                              ).value
+                                      }
+                                      onChange={(v) => setMainOverride(row.key, field.id, v)}
+                                      options={optionsOf(config.tableId, field)}
+                                      linkTableId={field.linkTableId}
+                                      label={fieldLabel(field, cfgMap.get(field.id))}
+                                      dateDisplay={cfg?.dateDisplay}
+                                    />
+                                    {!manual
+                                      ? (() => {
+                                          const info = inferLookupOf(row, field.id);
+                                          if (!info || !info.keys.length) return null;
+                                          if (!info.hit) {
+                                            const cnt = info.table?.keys.length ?? 0;
+                                            const sim = similarKeys(info.table, info.keys);
+                                            return (
+                                              <div className="cfg-hint">
+                                                组合推断未在内置规则命中：来源键「
+                                                {info.keys.join('、')}」（
+                                                {cnt ? `内置规则共 ${cnt} 个键` : '内置规则行未配置'}
+                                                {sim.length ? `，相近键：${sim.join('、')}` : ''}
+                                                ）。请检查内置规则键或来源字段取值
+                                              </div>
+                                            );
+                                          }
+                                          const matched = selectTargetValue(
+                                            info.hit.row.value,
+                                            field,
+                                            optionsOf(config.tableId, field),
+                                          ).value;
+                                          const empty = Array.isArray(matched)
+                                            ? matched.length === 0
+                                            : matched === '';
+                                          return empty ? (
+                                            <div className="cfg-hint">
+                                              推断值「{info.hit.row.value}
+                                              」不在该字段的选项中，提交时不会写入，请补充选项或在内置规则中修正
+                                            </div>
+                                          ) : null;
+                                        })()
+                                      : null}
+                                  </>
+                                ) : (
+                                  <FieldEditor
+                                    field={field}
+                                    value={row.values[field.id]}
+                                    onChange={(v) =>
+                                      patchRow(row.key, { values: { ...row.values, [field.id]: v } })
                                     }
-                                    const matched = selectTargetValue(
-                                      info.hit.row.value,
-                                      field,
-                                      optionsOf(config.tableId, field),
-                                    ).value;
-                                    const empty = Array.isArray(matched)
-                                      ? matched.length === 0
-                                      : matched === '';
-                                    return empty ? (
-                                      <div className="cfg-hint">
-                                        推断值「{info.hit.row.value}
-                                        」不在该字段的选项中，提交时不会写入，请补充选项或在内置规则中修正
-                                      </div>
-                                    ) : null;
-                                  })()
-                                : null}
-                            </>
-                          ) : (
-                            <FieldEditor
-                              field={field}
-                              value={row.values[field.id]}
-                              onChange={(v) =>
-                                patchRow(row.key, { values: { ...row.values, [field.id]: v } })
-                              }
-                              options={optionsOf(config.tableId, field)}
-                              userOptions={userOptionsOf(config.tableId, field)}
-                              userRule={userRule}
-                              ruleValue={mainRuleValueOf(row, userRule)}
-                              linkTableId={field.linkTableId}
-                              recordId={editing ? record?.recordId : undefined}
-                              label={fieldLabel(field, cfgMap.get(field.id))}
-                              dateDisplay={cfg?.dateDisplay}
-                            />
-                          )}
+                                    options={optionsOf(config.tableId, field)}
+                                    userOptions={userOptionsOf(config.tableId, field)}
+                                    userRule={userRule}
+                                    ruleValue={mainRuleValueOf(row, userRule)}
+                                    linkTableId={field.linkTableId}
+                                    recordId={editing ? record?.recordId : undefined}
+                                    label={fieldLabel(field, cfgMap.get(field.id))}
+                                    dateDisplay={cfg?.dateDisplay}
+                                  />
+                                )}
+                              </div>
+                            );
+                          })}
                         </div>
-                      );
-                    })}
-                  </div>
+                      </section>
+                    );
+                  })}
 
                   {subsLoading ? (
                     <div className="doc-loading">
