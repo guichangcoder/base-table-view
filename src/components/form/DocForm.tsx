@@ -834,13 +834,24 @@ export function DocForm({
     subs: emptySubs(),
   });
 
+  /**
+   * 「关联记录取值」字段是指向外部表的关联字段时按单选处理：
+   * 来源带出多条（如客户档案挂了多个地址）时只保留第一条，与控件显示保持一致
+   * （LinkFieldSelect 单选模式只渲染 value[0]），避免界面只显示一条却写入全部。
+   * 字段 id 在数据表内全局唯一，因此只按 field.id 命中规则即可。
+   */
+  const singlePickValue = (field: FieldMetaLite, v: FormValue): FormValue =>
+    Array.isArray(v) && v.length > 1 && isLinkType(field.type) && allPickRules.some((r) => r.fieldId === field.id)
+      ? v.slice(0, 1)
+      : v;
+
   /** 编辑态：用已有记录初始化主表行（历史值按普通值载入，不再强行重算映射） */
   const editMainRow = (row: RecordRow): MainRowState => {
     const values: Record<string, FormValue> = {};
     // 除展示字段外，也载入关联/可编辑字段：人员来源规则可能用未展示的关联字段做筛选条件
     fields.forEach((f) => {
       if (isEditableType(f.type) || isLinkType(f.type)) {
-        values[f.id] = toFormValue(row.fields?.[f.id], f);
+        values[f.id] = singlePickValue(f, toFormValue(row.fields?.[f.id], f));
       }
     });
     const contractIds = contractField ? extractLinkIds(row.fields?.[contractField.id]) : [];
@@ -887,7 +898,7 @@ export function DocForm({
           out[sm.tableId] = list.map((rec) => {
             const values: Record<string, FormValue> = {};
             targets.forEach((f) => {
-              values[f.id] = toFormValue(rec.fields?.[f.id], f);
+              values[f.id] = singlePickValue(f, toFormValue(rec.fields?.[f.id], f));
             });
             return { key: uid('s'), recordId: rec.recordId, values };
           });
@@ -1226,8 +1237,8 @@ export function DocForm({
     const inferred = inferOf(row, field.id);
     if (inferred) return inferred;
     return row.auto[field.id] !== undefined
-      ? toFormValue(row.auto[field.id], field)
-      : row.values[field.id];
+      ? singlePickValue(field, toFormValue(row.auto[field.id], field))
+      : singlePickValue(field, row.values[field.id]);
   };
 
   /** 写入/清除主表字段的手动改选值：undefined 表示恢复自动带出 */
@@ -1279,9 +1290,9 @@ export function DocForm({
     field: FieldMetaLite,
     resolved: ResolvedMap | undefined,
   ): { value: FormValue | undefined; auto: boolean } => {
-    if (!resolved) return { value: sub.values[field.id], auto: false };
+    if (!resolved) return { value: singlePickValue(field, sub.values[field.id]), auto: false };
     // 编辑态载入的历史子表值保持原样，只有用户改了合同才按新来源重新带出
-    if (!row.derive) return { value: sub.values[field.id], auto: false };
+    if (!row.derive) return { value: singlePickValue(field, sub.values[field.id]), auto: false };
     if (resolved.src === 'hop1' || resolved.src === 'hop2') {
       const rawRow = resolved.src === 'hop1' ? row.sourceData?.hop1 : row.sourceData?.hop2;
       const dispRow =
@@ -1293,7 +1304,7 @@ export function DocForm({
         field,
       );
       if (!isEmptyValue(raw)) {
-        const v = toFormValue(raw, field);
+        const v = singlePickValue(field, toFormValue(raw, field));
         // 关联字段的空关联（recordIds 为空数组）不算带出值，避免显示“已带出”但实际为空
         const empty = Array.isArray(v) ? v.length === 0 : v === '';
         if (!empty) return { value: v, auto: true };
@@ -1346,7 +1357,7 @@ export function DocForm({
       const empty = Array.isArray(value) ? value.length === 0 : value === '';
       return empty ? undefined : value;
     }
-    return toFormValue(raw, target);
+    return singlePickValue(target, toFormValue(raw, target));
   };
 
   /** 单据字段当前值 → 来源记录字段的写入值（文本优先；单选 / 多选按名称匹配联系人表选项） */
@@ -1691,9 +1702,9 @@ export function DocForm({
       return { value: empty ? undefined : r.value, unmatched: r.unmatched };
     }
     const raw = row.auto[field.id];
-    if (raw === undefined) return { value: row.values[field.id], unmatched: [] };
+    if (raw === undefined) return { value: singlePickValue(field, row.values[field.id]), unmatched: [] };
     if (field.type !== FT.SingleSelect && field.type !== FT.MultiSelect) {
-      return { value: toFormValue(raw, field), unmatched: [] };
+      return { value: singlePickValue(field, toFormValue(raw, field)), unmatched: [] };
     }
     const { value, unmatched } = selectTargetValue(
       raw,
