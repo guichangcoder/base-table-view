@@ -3,6 +3,7 @@ import {
   emptyConfig,
   type ButtonDisableRule,
   type ButtonHttpConfig,
+  type CondOp,
   type DocConfig,
   type DocInferRow,
   type DocInferRule,
@@ -10,6 +11,7 @@ import {
   type DocMapping,
   type DocSource,
   type DocSubConfig,
+  type FieldCondition,
   type HttpBodyFormat,
   type HttpPair,
   type LinkRule,
@@ -192,6 +194,49 @@ function compactHttp(h?: ButtonHttpConfig): ButtonHttpConfig | undefined {
  * - 完全默认（可见且无其它规则）的字段整项不落盘，避免「每字段 40+ 字节」的白占。
  * 返回 undefined 表示该项无需落盘。
  */
+/** 条件规则支持的运算符白名单（读取侧据此丢弃非法运算符） */
+const COND_OPS: CondOp[] = ['is', 'isNot', 'contains', 'notContains', 'isEmpty', 'isNotEmpty'];
+
+/** 条件规则瘦身：来源字段与运算符齐备才落盘；isEmpty / isNotEmpty 不落比较值 */
+function compactCondition(c: FieldCondition | undefined): FieldCondition | undefined {
+  if (!c || !c.fieldId || !COND_OPS.includes(c.op)) return undefined;
+  const value = (c.value ?? '').trim();
+  if (c.op !== 'isEmpty' && c.op !== 'isNotEmpty' && !value) return undefined;
+  const out: FieldCondition = { fieldId: c.fieldId, op: c.op };
+  if (value) out.value = value;
+  if (c.hide !== undefined) out.hide = !!c.hide;
+  if (c.require !== undefined) out.require = !!c.require;
+  return out;
+}
+
+/** 读取条件规则：来源字段缺失、运算符不认识、比较值为空时丢整条（未命中即沿用静态配置） */
+function hydrateCondition(raw: unknown): FieldCondition | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const c = raw as Partial<FieldCondition>;
+  if (typeof c.fieldId !== 'string' || !c.fieldId) return undefined;
+  if (!COND_OPS.includes(c.op as CondOp)) return undefined;
+  return compactCondition({
+    fieldId: c.fieldId,
+    op: c.op as CondOp,
+    value: typeof c.value === 'string' ? c.value : '',
+    hide: typeof c.hide === 'boolean' ? c.hide : undefined,
+    require: typeof c.require === 'boolean' ? c.require : undefined,
+  });
+}
+
+/** 子表字段级条件规则瘦身：目标字段 id → 规则，非法项直接丢弃 */
+function compactFieldConditions(
+  raw: Record<string, FieldCondition> | undefined,
+): Record<string, FieldCondition> | undefined {
+  if (!raw) return undefined;
+  const out: Record<string, FieldCondition> = {};
+  Object.entries(raw).forEach(([fieldId, cond]) => {
+    const c = compactCondition(cond);
+    if (fieldId && c) out[fieldId] = c;
+  });
+  return Object.keys(out).length ? out : undefined;
+}
+
 function compactField(f: FieldConfig): FieldConfig | undefined {
   const out = { fieldId: f.fieldId } as FieldConfig;
   if (f.visible === false) out.visible = false;
@@ -209,6 +254,8 @@ function compactField(f: FieldConfig): FieldConfig | undefined {
     if (f.emphasis.highlight) e.highlight = f.emphasis.highlight;
     if (Object.keys(e).length) out.emphasis = e;
   }
+  const condition = compactCondition(f.condition);
+  if (condition) out.condition = condition;
   return Object.keys(out).length > 1 ? out : undefined;
 }
 
@@ -292,6 +339,8 @@ function compactSub(s: DocSubConfig): DocSubConfig | undefined {
   if (fieldOrder.length) out.fieldOrder = fieldOrder;
   const hidden = Array.from(new Set((s.hiddenFieldIds ?? []).filter(Boolean)));
   if (hidden.length) out.hiddenFieldIds = hidden;
+  const fieldConditions = compactFieldConditions(s.fieldConditions);
+  if (fieldConditions) out.fieldConditions = fieldConditions;
   return out;
 }
 
@@ -550,6 +599,13 @@ function hydrateSub(raw: unknown): DocSubConfig | undefined {
       if (fieldId && Array.isArray(ids)) search[fieldId] = ids.map(String).filter(Boolean);
     });
   }
+  const conditions: Record<string, FieldCondition> = {};
+  if (s.fieldConditions && typeof s.fieldConditions === 'object') {
+    Object.entries(s.fieldConditions).forEach(([fieldId, cond]) => {
+      const c = hydrateCondition(cond);
+      if (fieldId && c) conditions[fieldId] = c;
+    });
+  }
   return {
     tableId: String(s.tableId),
     linkFieldId: typeof s.linkFieldId === 'string' ? s.linkFieldId : '',
@@ -562,6 +618,7 @@ function hydrateSub(raw: unknown): DocSubConfig | undefined {
     ...(Array.isArray(s.hiddenFieldIds) && s.hiddenFieldIds.length
       ? { hiddenFieldIds: s.hiddenFieldIds.map(String).filter(Boolean) }
       : {}),
+    ...(Object.keys(conditions).length ? { fieldConditions: conditions } : {}),
   };
 }
 
@@ -808,6 +865,7 @@ export function hydrateConfig(raw: unknown): PluginData {
                   : undefined,
               http: hydrateHttp(f.http, legacy),
               emphasis: f.emphasis && typeof f.emphasis === 'object' ? { ...f.emphasis } : undefined,
+              condition: hydrateCondition(f.condition),
             };
           })
       : [],

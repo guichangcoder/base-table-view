@@ -15,6 +15,7 @@ import type {
 import { uid, visibleFieldIds } from '../../utils/configOps';
 import { toneOf } from '../../utils/palette';
 import { fieldLabel } from '../../utils/validator';
+import { fieldState, makeCondCtx, type CondCtx, type FieldState } from '../../utils/condition';
 import {
   buildFieldValue,
   cellTexts,
@@ -1277,6 +1278,69 @@ export function DocForm({
     return row.auto[field.id] !== undefined
       ? toFormValue(row.auto[field.id], field)
       : row.values[field.id];
+  };
+
+  /**
+   * 主表字段条件规则引用的来源字段 id：只对这些字段取值，避免逐字段无谓计算。
+   * 主表字段配置与浏览页共用同一份 config.fields，因此条件规则只需配一次。
+   */
+  const mainCondSrcIds = useMemo(() => {
+    const ids = new Set<string>();
+    config.fields.forEach((c) => {
+      if (c.condition?.fieldId) ids.add(c.condition.fieldId);
+    });
+    return ids;
+  }, [config.fields]);
+
+  /** 主表字段元信息：优先表单展示字段，兜底主表全部字段 */
+  const mainFieldOf = (fieldId: string): FieldMetaLite | undefined =>
+    mainDisplay.find((f) => f.id === fieldId) ?? fieldMap.get(fieldId);
+
+  /** 主表条件求值上下文：来源字段取该行当前表单值（与界面显示同一取值链） */
+  const mainCondCtx = (row: MainRowState): CondCtx => {
+    const condValues: Record<string, FormValue> = {};
+    mainCondSrcIds.forEach((id) => {
+      const f = mainFieldOf(id);
+      if (f) condValues[id] = mainValueOf(row, f);
+    });
+    return makeCondCtx(condValues, mainFieldOf, (id) => {
+      const f = mainFieldOf(id);
+      return f ? optionsOf(config.tableId, f) : [];
+    });
+  };
+
+  /** 主表字段当前显隐 / 必填：静态配置叠加字段级条件规则（界面显隐与提交校验共用） */
+  const mainStateOf = (ctx: CondCtx, fieldId: string): FieldState => {
+    const cfg = cfgMap.get(fieldId);
+    if (!cfg) return { hidden: false, required: false };
+    return fieldState(cfg.condition, ctx, { visible: cfg.visible, required: cfg.required });
+  };
+
+  /** 子表行的条件求值上下文：来源字段取该行当前值（逐行独立求值） */
+  const subCondCtx = (row: MainRowState, sub: SubRowState, sm: DocSubMeta): CondCtx => {
+    const map = subResolved.get(sm.tableId);
+    const condValues: Record<string, FormValue | undefined> = {};
+    Object.values(sm.fieldConditions ?? {}).forEach((c) => {
+      if (!c?.fieldId || condValues[c.fieldId] !== undefined) return;
+      const f = sm.fields.find((x) => x.id === c.fieldId);
+      if (f) condValues[f.id] = subFieldValue(row, sub, f, map?.get(f.id)).value;
+    });
+    return makeCondCtx(
+      condValues,
+      (id) => sm.fields.find((f) => f.id === id),
+      (id) => {
+        const f = sm.fields.find((x) => x.id === id);
+        return f ? optionsOf(sm.tableId, f) : [];
+      },
+    );
+  };
+
+  /** 子表字段当前显隐 / 必填：静态必填列表 / 隐藏列表叠加该行字段级条件规则 */
+  const subStateOf = (ctx: CondCtx, sm: DocSubMeta, fieldId: string): FieldState => {
+    return fieldState(sm.fieldConditions?.[fieldId], ctx, {
+      visible: !(sm.hiddenFieldIds ?? []).includes(fieldId),
+      required: (sm.required ?? []).includes(fieldId),
+    });
   };
 
   /** 写入/清除主表字段的手动改选值：undefined 表示恢复自动带出 */
@@ -2553,7 +2617,10 @@ export function DocForm({
       }
 
       const mainPayload: Record<string, unknown> = {};
+      const condCtx = mainCondCtx(row);
       mainDisplay.forEach((f) => {
+        // 条件隐藏的字段不写入：编辑态库中原值保留，不被空值覆盖
+        if (mainStateOf(condCtx, f.id).hidden) return;
         // 配置关闭「可编辑」的字段不写回：保持数据表里的原值
         if (cfgMap.get(f.id)?.readonly === true && row.auto[f.id] === undefined) return;
         const write = mainWriteValue(row, f);
@@ -2584,7 +2651,10 @@ export function DocForm({
         const linkType = sm.fields.find((f) => f.id === sm.linkFieldId)?.type ?? FT.DuplexLink;
         for (const sub of row.subs[sm.tableId] ?? []) {
           const payload: Record<string, unknown> = {};
+          const subCtx = subCondCtx(row, sub, sm);
           targets.forEach((f) => {
+            // 条件隐藏的子表字段不写入：编辑态该子记录原值保留
+            if (subStateOf(subCtx, sm, f.id).hidden) return;
             const resolved = subResolved.get(sm.tableId)?.get(f.id);
             const built = buildFieldValue(
               f.type,
@@ -2633,15 +2703,15 @@ export function DocForm({
   const handleSubmit = async () => {
     const miss: Record<string, string> = {};
     const tips: string[] = [];
-    const requiredMain = config.fields
-      .filter((c) => c.required && mainDisplay.some((f) => f.id === c.fieldId))
-      .map((c) => mainDisplay.find((f) => f.id === c.fieldId))
-      .filter((f): f is FieldMetaLite => !!f);
 
     rows.forEach((row, i) => {
       const label = `第 ${i + 1} 条主表记录`;
       if (!row.contractId) miss[`${row.key}:contract`] = '合同';
-      requiredMain.forEach((f) => {
+      // 主表必填按该行「静态 required + 字段级条件规则」判定；条件隐藏的字段既不校验也不提交
+      const mainCtx = mainCondCtx(row);
+      mainDisplay.forEach((f) => {
+        const state = mainStateOf(mainCtx, f.id);
+        if (state.hidden || !state.required) return;
         if (isBlank(mainValueOf(row, f))) miss[`${row.key}:${f.id}`] = f.name;
       });
       meta?.subMetas.forEach((sm) => {
@@ -2650,11 +2720,18 @@ export function DocForm({
         const subs = row.subs[sm.tableId] ?? [];
         // 新增单据要求每张子表至少 1 行；编辑态允许把子表行全部删除
         if (!subs.length && !editing) tips.push(`${label}缺少「${tableLabel}」记录`);
-        const requiredFields = sm.required
+        // 校验范围 = 静态必填 ∪ 配了条件规则的字段（条件命中可把字段改为必填）
+        const checkIds = Array.from(
+          new Set([...(sm.required ?? []), ...Object.keys(sm.fieldConditions ?? {})]),
+        );
+        const requiredFields = checkIds
           .map((id) => targets.find((f) => f.id === id))
           .filter((f): f is FieldMetaLite => !!f);
         subs.forEach((sub) => {
+          const subCtx = subCondCtx(row, sub, sm);
           requiredFields.forEach((f) => {
+            const state = subStateOf(subCtx, sm, f.id);
+            if (state.hidden || !state.required) return;
             const resolved = subResolved.get(sm.tableId)?.get(f.id);
             if (isBlank(subFieldValue(row, sub, f, resolved).value)) {
               miss[`${row.key}:${sm.tableId}:${sub.key}:${f.id}`] = `${tableLabel}·${f.name}`;
@@ -2704,7 +2781,10 @@ export function DocForm({
       for (const row of rows) {
         // 主表：带出字段以系统值为准，其余取用户输入
         const mainPayload: Record<string, unknown> = {};
+        const condCtx = mainCondCtx(row);
         mainDisplay.forEach((f) => {
+          // 条件隐藏的字段不写入：不产生空值覆盖
+          if (mainStateOf(condCtx, f.id).hidden) return;
           // 配置关闭「可编辑」的字段不写回：带出值仍以系统值提交，纯只读字段跳过
           if (cfgMap.get(f.id)?.readonly === true && row.auto[f.id] === undefined) return;
           const write = mainWriteValue(row, f);
@@ -2733,7 +2813,10 @@ export function DocForm({
           const linkType = sm.fields.find((f) => f.id === sm.linkFieldId)?.type ?? FT.DuplexLink;
           for (const sub of row.subs[sm.tableId] ?? []) {
             const payload: Record<string, unknown> = {};
+            const subCtx = subCondCtx(row, sub, sm);
             targets.forEach((f) => {
+              // 条件隐藏的子表字段不写入
+              if (subStateOf(subCtx, sm, f.id).hidden) return;
               const resolved = subResolved.get(sm.tableId)?.get(f.id);
               const built = buildFieldValue(
                 f.type,
@@ -3007,7 +3090,8 @@ export function DocForm({
                 {targets.map((field) => (
                   <th key={field.id}>
                     {fieldLabel(field, cfgMap.get(field.id))}
-                    {sm.required.includes(field.id) ? (
+                    {sm.required.includes(field.id) ||
+                    (sm.fieldConditions ?? {})[field.id]?.require === true ? (
                       <i className="field-required">*</i>
                     ) : null}
                   </th>
@@ -3021,6 +3105,10 @@ export function DocForm({
                   <tr key={sub.key}>
                     <td className="sub-col-index">{j + 1}</td>
                     {targets.map((field) => {
+                      // 条件隐藏的字段不渲染输入控件：保留空单元格维持列对齐
+                      if (subStateOf(subCondCtx(row, sub, sm), sm, field.id).hidden) {
+                        return <td key={field.id} />;
+                      }
                       const resolved = resolvedMap?.get(field.id);
                       const { value, auto } = subFieldValue(row, sub, field, resolved);
                       const isMissing = !!missing[
@@ -3209,7 +3297,7 @@ export function DocForm({
         <div className="form-body">
           {!ready ? (
             <div className="cfg-empty">
-              单据功能尚未配置完成：请在配置面板「主子表单据」中选择合同关联字段，并至少配置一张子表及其关联字段后保存。
+              单据功能尚未配置完成：请在配置面板「主子表单据」中选择合同关联字段后保存（子表可不配置）。
             </div>
           ) : metaLoading ? (
             <div className="doc-loading">
@@ -3291,6 +3379,12 @@ export function DocForm({
 
                   {mainBlocks.map((block) => {
                     const tone = toneOf(block.color);
+                    // 字段级条件规则：按该行当前值判定显隐，整组全隐藏时该分组不出现
+                    const condCtx = mainCondCtx(row);
+                    const shownFields = block.fields.filter(
+                      (f) => !mainStateOf(condCtx, f.id).hidden,
+                    );
+                    if (!shownFields.length) return null;
                     return (
                       <section
                         className="form-group"
@@ -3302,7 +3396,7 @@ export function DocForm({
                           <h3 style={{ color: tone.color }}>{block.name}</h3>
                         </div>
                         <div className={`form-grid cols-${block.columns}`}>
-                          {block.fields.map((field) => {
+                          {shownFields.map((field) => {
                             const cfg = cfgMap.get(field.id);
                             const auto = row.auto[field.id] !== undefined;
                             // 配置中关闭「可编辑」的字段：与「自动带出」一样按只读渲染，不给录入控件
@@ -3318,9 +3412,7 @@ export function DocForm({
                             // 组合推断值（产品线 + 模组 → 产品系列）
                             const inferred = inferRule ? inferOf(row, field.id) : undefined;
                             const isMissing = !!missing[`${row.key}:${field.id}`];
-                            const required = config.fields.some(
-                              (c) => c.fieldId === field.id && c.required,
-                            );
+                            const required = mainStateOf(condCtx, field.id).required;
                             const userRule = userRuleOf(config.tableId, field.id);
                             const mainResolved = mainPairs.find((p) => p.to.id === field.id);
                             // 日期字段显示精度由字段配置决定

@@ -6,6 +6,7 @@ import { EMPHASIS_COLORS } from '../../utils/palette';
 import { FieldType } from '@lark-base-open/js-sdk';
 import { BUTTON_TYPE } from '../../services/baseService';
 import { ButtonActionDialog } from './ButtonActionDialog';
+import { FieldConditionDialog } from './FieldConditionDialog';
 
 const FT = FieldType as any;
 
@@ -61,6 +62,8 @@ export function FieldSection({ config, fields, onChange }: Props) {
   const list = fields.filter((f) => !f.unsupported);
   const [editingId, setEditingId] = useState<string | null>(null);
   const editingField = editingId ? list.find((f) => f.id === editingId) : undefined;
+  const [condId, setCondId] = useState<string | null>(null);
+  const condField = condId ? list.find((f) => f.id === condId) : undefined;
 
   const patch = (fieldId: string, p: Partial<FieldConfig>) => {
     onChange(setFieldConfig(config, fieldId, p));
@@ -90,6 +93,8 @@ export function FieldSection({ config, fields, onChange }: Props) {
       <p className="cfg-hint">
         「必填」只对前端可编辑字段生效，提交时会校验；只读字段（公式、创建时间等）不参与必填。「可编辑」关闭后该字段在前端仅展示、置灰不可修改。
         <br />
+        「条件」可配置单条规则：当某个来源字段满足条件（等于 / 包含 / 为空等）时，本字段是否显示 / 隐藏、是否必填。命中按规则、未命中沿用上面的静态设置；被隐藏的字段不展示也不提交校验，编辑态保留库中原值。
+        <br />
         字段名后的类型标签可点击：切成「按钮」表示该字段在前端渲染成按钮（用于数据表里的按钮字段），再点一下恢复按普通字段展示。
         <br />
         按钮字段可在最后一列点「配置」打开「按钮动作配置」弹窗：请求方法、请求地址、请求参数、请求头、请求体都可配置，形式对齐数据表工作流里的「发送 HTTP 请求」节点。
@@ -106,6 +111,7 @@ export function FieldSection({ config, fields, onChange }: Props) {
           <div>显示</div>
           <div>可编辑</div>
           <div>必填</div>
+          <div>条件</div>
           <div>加粗</div>
           <div>字体颜色</div>
           <div>底色高亮</div>
@@ -201,6 +207,16 @@ export function FieldSection({ config, fields, onChange }: Props) {
                 </Checkbox>
               </div>
               <div>
+                <Button
+                  size="small"
+                  theme={cfg?.condition ? 'light' : 'borderless'}
+                  type="primary"
+                  onClick={() => setCondId(field.id)}
+                >
+                  {cfg?.condition ? '已设条件' : '条件'}
+                </Button>
+              </div>
+              <div>
                 <Checkbox
                   checked={!!cfg?.emphasis?.bold}
                   disabled={rowDisabled}
@@ -267,6 +283,22 @@ export function FieldSection({ config, fields, onChange }: Props) {
           onOk={(next) => {
             patch(editingField.id, { http: next });
             setEditingId(null);
+          }}
+        />
+      ) : null}
+
+      {condField ? (
+        <FieldConditionDialog
+          visible
+          fieldName={condField.name}
+          value={cfgMap.get(condField.id)?.condition}
+          sourceFields={list.filter(
+            (f) => f.id !== condField.id && !isButtonField(f, cfgMap.get(f.id)),
+          )}
+          onCancel={() => setCondId(null)}
+          onOk={(next) => {
+            patch(condField.id, { condition: next });
+            setCondId(null);
           }}
         />
       ) : null}

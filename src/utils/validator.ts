@@ -17,14 +17,20 @@ export function validateRequired(
   fields: FieldMetaLite[],
   configs: FieldConfig[],
   values: Record<string, unknown>,
+  /** 字段级条件规则求值：返回该字段当前是否隐藏 / 是否必填；缺省时只看静态配置 */
+  stateOf?: (fieldId: string) => { hidden: boolean; required: boolean },
 ): MissingField[] {
   const missing: MissingField[] = [];
   const cfgMap = new Map(configs.map((c) => [c.fieldId, c]));
 
   fields.forEach((field) => {
     const cfg = cfgMap.get(field.id);
-    if (!cfg || !cfg.required) return;
-    if (!cfg.visible) return;
+    if (!cfg) return;
+    // 隐藏字段不参与校验：条件隐藏与静态隐藏一视同仁
+    const state = stateOf
+      ? stateOf(field.id)
+      : { hidden: !cfg.visible, required: !!cfg.required };
+    if (state.hidden || !state.required) return;
     if (!field.editable || field.readonlyType) return;
     if (cfg.readonly) return;
     if (isEmptyValue(values[field.id])) {

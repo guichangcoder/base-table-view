@@ -18,6 +18,7 @@ import type {
 import { emptyDocConfig, updateDoc } from '../../utils/configOps';
 import { isEditableType, isLinkType, isReadonlyType, isSearchableType, listFields, listSelectOptions, type SelectOptionLite } from '../../services/baseService';
 import { collectFieldTexts } from '../../services/recordService';
+import { FieldConditionDialog } from './FieldConditionDialog';
 
 const FT = FieldType as any;
 
@@ -214,6 +215,8 @@ export function DocSection({ config, fields, tables, onChange }: Props) {
   /** 子表字段拖拽排序状态 */
   const [subDrag, setSubDrag] = useState<SubDragState | null>(null);
   const [subDrop, setSubDrop] = useState<SubDropHint | null>(null);
+  /** 正在配置条件规则的子表字段：index 为子表序号，fieldId 为该子表字段 id */
+  const [subCond, setSubCond] = useState<{ index: number; fieldId: string } | null>(null);
 
   const resetSubDrag = () => {
     setSubDrag(null);
@@ -1167,6 +1170,7 @@ export function DocSection({ config, fields, tables, onChange }: Props) {
       <p className="cfg-hint">
         启用后浏览页出现「新增{config.doc?.name?.trim() || '单据'}」入口：选择合同后，合同字段按映射自动带出到主表记录并置为只读；
         子表以「字段做列、记录做行」的表格录入，字段可按配置从主表 / 合同 / 客户带出（可选查找引用等只读字段）。
+        子表可不配置，此时单据只按主表字段带出并新增一条主表记录。
         来源为多值（查找引用 / 多选）且目标为单选时，每个值生成一行（如合同产品线）。
         保存时先写主表再逐张写子表，任一步失败会回滚本次全部新增。
       </p>
@@ -1294,6 +1298,35 @@ export function DocSection({ config, fields, tables, onChange }: Props) {
               <span className="cfg-hint">每张子表在新增页按表格录入且至少保留 1 行，字段来源可逐项配置；
                 子表上直接指向客户档案子表的双向关联字段（如合同客户的联系人、地址）无需配置来源，自动只展示当前客户的关联记录，可选可新建并回写客户档案</span>
             </div>
+            {subCond
+              ? (() => {
+                  const sub = subs[subCond.index];
+                  const subFields = subFieldMap[sub?.tableId ?? ''] ?? [];
+                  const candidates = targetCandidates(subFields, sub?.linkFieldId ?? '', true);
+                  const target = candidates.find((f) => f.id === subCond.fieldId);
+                  if (!sub || !target) return null;
+                  return (
+                    <FieldConditionDialog
+                      visible
+                      fieldName={target.name}
+                      value={sub.fieldConditions?.[target.id]}
+                      sourceFields={candidates.filter((f) => f.id !== target.id)}
+                      onCancel={() => setSubCond(null)}
+                      onOk={(next) => {
+                        const conditions = { ...(sub.fieldConditions ?? {}) };
+                        if (next) conditions[target.id] = next;
+                        else delete conditions[target.id];
+                        updateSub(subCond.index, {
+                          fieldConditions: Object.keys(conditions).length
+                            ? conditions
+                            : undefined,
+                        });
+                        setSubCond(null);
+                      }}
+                    />
+                  );
+                })()
+              : null}
             {subs.map((sub, idx) => {
               const subFields = subFieldMap[sub.tableId] ?? [];
               const tableOpts = allTables
@@ -1448,6 +1481,16 @@ export function DocSection({ config, fields, tables, onChange }: Props) {
                                     onChange={(v) => toggleSubField(idx, sub, f.id, !!v)}
                                   />
                                   <span className="cfg-hint">{hidden ? '隐藏' : '显示'}</span>
+                                  <Button
+                                    size="small"
+                                    theme={
+                                      (sub.fieldConditions ?? {})[f.id] ? 'light' : 'borderless'
+                                    }
+                                    type="primary"
+                                    onClick={() => setSubCond({ index: idx, fieldId: f.id })}
+                                  >
+                                    {(sub.fieldConditions ?? {})[f.id] ? '已设条件' : '条件'}
+                                  </Button>
                                 </div>
                               </Fragment>
                             );
@@ -1457,7 +1500,7 @@ export function DocSection({ config, fields, tables, onChange }: Props) {
                           ) : null}
                         </div>
                         <p className="cfg-hint" style={{ marginTop: 6 }}>
-                          按住字段行拖动即可自由调整顺序，开关控制该字段是否展示。
+                          按住字段行拖动即可自由调整顺序，开关控制该字段是否展示；「条件」可配置当本行某个字段满足条件时，该字段是否显示 / 隐藏、是否必填。
                         </p>
                       </div>
                     </div>

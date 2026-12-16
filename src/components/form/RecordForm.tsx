@@ -17,6 +17,7 @@ import {
   type FormValue,
 } from '../../utils/valueConverter';
 import { fieldLabel, validateRequired } from '../../utils/validator';
+import { fieldState, makeCondCtx, type FieldState } from '../../utils/condition';
 import { toneOf } from '../../utils/palette';
 import {
   clearDraft,
@@ -98,6 +99,22 @@ export function RecordForm({ open, mode, config, fields, record, saving, onCance
     () => blocks.flatMap((b) => b.ids).map((id) => fieldMap.get(id)).filter((f): f is FieldMetaLite => !!f),
     [blocks, fieldMap],
   );
+
+  /** 条件求值用选项：优先补读的原生选项，回落字段元信息 */
+  const optionsByField = (fieldId: string): SelectOptionLite[] => {
+    const native = selectOptions[fieldId];
+    return native?.length ? native : fieldMap.get(fieldId)?.options ?? [];
+  };
+
+  // 字段级条件求值上下文：来源字段取同一表单内的当前值
+  const condCtx = makeCondCtx(values, (id) => fieldMap.get(id), optionsByField);
+
+  /** 目标字段当前显隐 / 必填：静态配置叠加字段级条件规则（界面显隐与提交校验共用同一判定） */
+  const stateOf = (fieldId: string): FieldState => {
+    const cfg = cfgMap.get(fieldId);
+    if (!cfg) return { hidden: false, required: false };
+    return fieldState(cfg.condition, condCtx, { visible: cfg.visible, required: cfg.required });
+  };
 
   // 打开表单时按记录值初始化；若本机存有对应草稿，则用草稿覆盖（刷新后回到刚才填写的位置）
   useEffect(() => {
@@ -235,7 +252,7 @@ export function RecordForm({ open, mode, config, fields, record, saving, onCance
 
   const handleSubmit = () => {
     const editable = formFields.filter(canEdit);
-    const miss = validateRequired(editable, config.fields, values);
+    const miss = validateRequired(editable, config.fields, values, stateOf);
     if (miss.length) {
       setMissing(Object.fromEntries(miss.map((m) => [m.fieldId, m.label])));
       Toast.error(`请填写必填项：${miss.map((m) => m.label).join('、')}`);
@@ -244,6 +261,8 @@ export function RecordForm({ open, mode, config, fields, record, saving, onCance
 
     const payload: Record<string, unknown> = {};
     editable.forEach((f) => {
+      // 条件隐藏的字段不提交：编辑态库中原值保留，不被空值覆盖
+      if (stateOf(f.id).hidden) return;
       // 编辑态只提交改动过的字段：多人同时编辑同一条记录时，不会把别人刚改的字段覆盖回旧值
       if (mode === 'edit' && record && sameFormValue(values[f.id], toFormValue(record.fields?.[f.id], f))) {
         return;
@@ -340,6 +359,9 @@ export function RecordForm({ open, mode, config, fields, record, saving, onCance
           ) : (
             blocks.map(({ group, ids }) => {
               const tone = toneOf(group.color);
+              // 条件隐藏的字段不渲染；整组字段全被隐藏时该分组也不出现
+              const shown = ids.filter((id) => !stateOf(id).hidden);
+              if (!shown.length) return null;
               return (
                 <section
                   className="form-group"
@@ -351,7 +373,7 @@ export function RecordForm({ open, mode, config, fields, record, saving, onCance
                     <h3 style={{ color: tone.color }}>{group.name}</h3>
                   </div>
                   <div className={`form-grid cols-${group.columns}`}>
-                    {ids.map((id) => {
+                    {shown.map((id) => {
                       const field = fieldMap.get(id);
                       if (!field) return null;
                       const cfg = cfgMap.get(id);
@@ -360,7 +382,7 @@ export function RecordForm({ open, mode, config, fields, record, saving, onCance
                         <div className={`form-item${isMissing ? ' missing' : ''}`} key={id}>
                           <label className="form-label">
                             {fieldLabel(field, cfg)}
-                            {cfg?.required && canEdit(field) ? (
+                            {stateOf(id).required && canEdit(field) ? (
                               <i className="field-required">*</i>
                             ) : null}
                           </label>

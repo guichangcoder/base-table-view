@@ -9,6 +9,7 @@ import type {
   DocMapping,
   DocSource,
   DocSubConfig,
+  FieldCondition,
   FieldMetaLite,
 } from '../types';
 import { FieldType } from '@lark-base-open/js-sdk';
@@ -22,13 +23,13 @@ function errMsg(e: unknown): string {
   return String((e as Error)?.message ?? e);
 }
 
-/** 单据配置是否足以启用新增页 */
+/**
+ * 单据配置是否足以启用新增页。
+ * 只要求「已启用 + 选好合同关联字段」：子表可以不配置（此时仅按主表字段新增记录），
+ * 与配置面板允许零子表保存保持一致。
+ */
 export function docReady(doc?: DocConfig): boolean {
-  return !!(
-    doc?.enabled &&
-    doc.contractFieldId &&
-    (doc.subs ?? []).some((s) => s.tableId && s.linkFieldId)
-  );
+  return !!(doc?.enabled && doc.contractFieldId);
 }
 
 export interface DocSubMeta {
@@ -44,6 +45,8 @@ export interface DocSubMeta {
   /** 字段展示顺序与隐藏字段（配置面板可调） */
   fieldOrder?: string[];
   hiddenFieldIds?: string[];
+  /** 子表字段级条件规则：目标字段 id → 规则（来源字段取同一子表行的值） */
+  fieldConditions?: Record<string, FieldCondition>;
 }
 
 export interface DocMeta {
@@ -121,9 +124,13 @@ export async function loadDocMeta(
       linkSearchFields: sub.linkSearchFields,
       fieldOrder: sub.fieldOrder,
       hiddenFieldIds: sub.hiddenFieldIds,
+      fieldConditions: sub.fieldConditions,
     });
   }
-  if (!subMetas.length) warnings.push('未配置可用的子表，新增页无法生成子表记录');
+  // 不配置子表是允许的（纯主表单据，仅按主表字段新增）；只有「配了子表却都没配全」才提示补全
+  if (!subMetas.length && (doc?.subs ?? []).length) {
+    warnings.push('子表配置不完整：请为每张子表选择数据表与关联字段，否则无法生成子表记录');
+  }
 
   return {
     contractFieldId,

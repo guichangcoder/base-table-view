@@ -79,6 +79,29 @@ export interface FieldConfig {
   http?: ButtonHttpConfig;
   /** 日期字段显示精度：date = 仅年月日；datetime = 年月日 时:分；未配置保持原「零点省略时分」 */
   dateDisplay?: 'date' | 'datetime';
+  /** 字段级条件规则：来源字段命中条件时，本字段的显隐 / 必填按规则变化 */
+  condition?: FieldCondition;
+}
+
+/** 字段条件运算符 */
+export type CondOp = 'is' | 'isNot' | 'contains' | 'notContains' | 'isEmpty' | 'isNotEmpty';
+
+/**
+ * 字段级条件规则（单条件）：来源字段满足条件时，本字段按 hide / require 生效。
+ * - hide 维度：命中 → 隐藏；未命中 → 显示；
+ * - require 维度：命中 → 必填；未命中 → 按静态 required；
+ * 未配置的维度沿用静态配置。隐藏字段提交时不写入，编辑态库中原值保留。
+ */
+export interface FieldCondition {
+  /** 来源字段 id（与本字段同表；子表场景为同一子表行的字段） */
+  fieldId: string;
+  op: CondOp;
+  /** 比较值：选项类存选项名称，文本 / 数字存原文；isEmpty / isNotEmpty 忽略该值 */
+  value?: string;
+  /** 命中时隐藏（false = 命中时显示，即未命中时隐藏） */
+  hide?: boolean;
+  /** 命中时必填（false = 命中时改为非必填，覆盖静态 required） */
+  require?: boolean;
 }
 
 /** 分组配置 */
@@ -149,6 +172,8 @@ export interface DocSubConfig {
   fieldOrder?: string[];
   /** 子表隐藏字段 id（表单与浏览详情都不展示） */
   hiddenFieldIds?: string[];
+  /** 子表字段级条件规则：目标字段 id → 规则（来源字段取同一子表行的值） */
+  fieldConditions?: Record<string, FieldCondition>;
 }
 
 /**
