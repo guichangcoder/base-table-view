@@ -1283,14 +1283,16 @@ export function DocForm({
   /**
    * 主表字段条件规则引用的来源字段 id：只对这些字段取值，避免逐字段无谓计算。
    * 主表字段配置与浏览页共用同一份 config.fields，因此条件规则只需配一次。
+   * 注意：这里刻意不用 useMemo —— 该定义位于 `if (!open) return null` 之后，
+   * 若用 Hook 会破坏 Hooks 调用顺序（React #310）。
    */
-  const mainCondSrcIds = useMemo(() => {
+  const mainCondSrcIds = (() => {
     const ids = new Set<string>();
     config.fields.forEach((c) => {
       if (c.condition?.fieldId) ids.add(c.condition.fieldId);
     });
     return ids;
-  }, [config.fields]);
+  })();
 
   /** 主表字段元信息：优先表单展示字段，兜底主表全部字段 */
   const mainFieldOf = (fieldId: string): FieldMetaLite | undefined =>
